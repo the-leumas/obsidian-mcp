@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/the-leumas/obsidian-mcp/internal/vault"
@@ -13,7 +15,7 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.1.0"
+	ServerVersion   = "0.2.0"
 	ProtocolVersion = "2024-11-05"
 )
 
@@ -67,20 +69,71 @@ type ToolDef struct {
 	Annotations ToolAnnotations `json:"annotations"`
 }
 
-// Server serves the Obsidian vault over MCP stdio JSON-RPC 2.0.
-type Server struct {
-	v   *vault.Vault
-	out io.Writer
-	mu  sync.Mutex
+// VaultEntry represents a named Obsidian vault registered with the server.
+type VaultEntry struct {
+	Name    string       `json:"name"`
+	Path    string       `json:"path"`
+	Default bool         `json:"default"`
+	Vault   *vault.Vault `json:"-"`
 }
 
+// Server serves one or more Obsidian vaults over MCP stdio JSON-RPC 2.0.
+type Server struct {
+	vaults []VaultEntry
+	out    io.Writer
+	mu     sync.Mutex
+}
+
+// NewServer creates a Server backed by a single Obsidian vault.
 func NewServer(v *vault.Vault, out io.Writer) *Server {
-	return &Server{v: v, out: out}
+	root := v.Guard().Root()
+	name := filepath.Base(root)
+	if name == "" || name == "." || name == "/" {
+		name = "default"
+	}
+	return NewMultiServer([]VaultEntry{{
+		Name:    name,
+		Path:    root,
+		Default: true,
+		Vault:   v,
+	}}, out)
+}
+
+// NewMultiServer creates a Server backed by one or more named Obsidian vaults.
+func NewMultiServer(vaults []VaultEntry, out io.Writer) *Server {
+	copied := make([]VaultEntry, len(vaults))
+	copy(copied, vaults)
+	hasDefault := false
+	for _, entry := range copied {
+		if entry.Default {
+			hasDefault = true
+			break
+		}
+	}
+	if !hasDefault && len(copied) > 0 {
+		copied[0].Default = true
+	}
+	return &Server{vaults: copied, out: out}
 }
 
 // Tools returns all MCP tool definitions with JSON Schemas and annotations.
 func Tools() []ToolDef {
-	return []ToolDef{
+	tools := []ToolDef{
+		{
+			Name:        "list_vaults",
+			Description: "List all configured or auto-discovered Obsidian vaults (names, paths, and which vault is the default).",
+			Annotations: ToolAnnotations{
+				Title:           "List vaults",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
 		{
 			Name:        "search_vault",
 			Description: "Search Markdown notes across the Obsidian vault by substring or regex, optionally filtered by folder or tag. Returns path, line number, and snippet.",
@@ -512,6 +565,21 @@ func Tools() []ToolDef {
 			},
 		},
 	}
+	for i := range tools {
+		if tools[i].Name == "list_vaults" {
+			continue
+		}
+		props, _ := tools[i].InputSchema["properties"].(map[string]any)
+		if props == nil {
+			props = map[string]any{}
+			tools[i].InputSchema["properties"] = props
+		}
+		props["vault"] = map[string]any{
+			"type":        "string",
+			"description": "Optional vault name or path (from list_vaults) when multiple vaults are configured. Defaults to the primary vault.",
+		}
+	}
+	return tools
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes
@@ -604,6 +672,35 @@ func (s *Server) handle(req rpcRequest) rpcResponse {
 	}
 }
 
+func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
+	if len(s.vaults) == 0 {
+		return nil, fmt.Errorf("no vaults configured; pass --vault, OBSIDIAN_VAULT_PATH, OBSIDIAN_VAULT_PATHS, or set OBSIDIAN_DISCOVER=1")
+	}
+	var target struct {
+		Vault string `json:"vault"`
+	}
+	_ = json.Unmarshal(rawArgs, &target)
+	q := strings.TrimSpace(target.Vault)
+	if q == "" {
+		for _, entry := range s.vaults {
+			if entry.Default {
+				return entry.Vault, nil
+			}
+		}
+		return s.vaults[0].Vault, nil
+	}
+	for _, entry := range s.vaults {
+		if strings.EqualFold(entry.Name, q) || entry.Path == q {
+			return entry.Vault, nil
+		}
+	}
+	names := make([]string, len(s.vaults))
+	for i, entry := range s.vaults {
+		names[i] = entry.Name
+	}
+	return nil, fmt.Errorf("unknown vault %q (available: %s)", q, strings.Join(names, ", "))
+}
+
 func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage(`{}`)
@@ -619,13 +716,33 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		return string(b), false
 	}
 
+	if name == "list_vaults" {
+		defaultName := ""
+		for _, entry := range s.vaults {
+			if entry.Default {
+				defaultName = entry.Name
+				break
+			}
+		}
+		return encode(map[string]any{
+			"default_vault": defaultName,
+			"count":         len(s.vaults),
+			"vaults":        s.vaults,
+		}, nil)
+	}
+
+	v, vErr := s.resolveVault(rawArgs)
+	if vErr != nil {
+		return vErr.Error(), true
+	}
+
 	switch name {
 	case "search_vault":
 		var args vault.SearchParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.SearchVault(args))
+		return encode(v.SearchVault(args))
 	case "read_note":
 		var args struct {
 			Path             string `json:"path"`
@@ -639,13 +756,13 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if args.IncludeBacklinks != nil {
 			inc = *args.IncludeBacklinks
 		}
-		return encode(s.v.ReadNoteSection(args.Path, args.Heading, inc))
+		return encode(v.ReadNoteSection(args.Path, args.Heading, inc))
 	case "list_notes":
 		var args vault.ListNotesParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.ListNotes(args))
+		return encode(v.ListNotes(args))
 	case "list_tags":
 		var args struct {
 			Folder string `json:"folder"`
@@ -653,7 +770,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.ListTags(args.Folder))
+		return encode(v.ListTags(args.Folder))
 	case "list_folders":
 		var args struct {
 			Folder string `json:"folder"`
@@ -661,13 +778,13 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.ListFolders(args.Folder))
+		return encode(v.ListFolders(args.Folder))
 	case "query_tasks":
 		var args vault.QueryTasksParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.QueryTasks(args))
+		return encode(v.QueryTasks(args))
 	case "graph_neighbors":
 		var args struct {
 			Path string `json:"path"`
@@ -675,7 +792,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.GraphNeighbors(args.Path))
+		return encode(v.GraphNeighbors(args.Path))
 	case "get_note_outline":
 		var args struct {
 			Path string `json:"path"`
@@ -683,13 +800,13 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.GetNoteOutline(args.Path))
+		return encode(v.GetNoteOutline(args.Path))
 	case "batch_read_notes":
 		var args vault.BatchReadParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.BatchReadNotes(args))
+		return encode(v.BatchReadNotes(args))
 	case "get_vault_stats":
 		var args struct {
 			Folder string `json:"folder"`
@@ -697,7 +814,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.GetVaultStats(args.Folder))
+		return encode(v.GetVaultStats(args.Folder))
 	case "find_broken_links":
 		var args struct {
 			Folder string `json:"folder"`
@@ -706,7 +823,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.FindBrokenLinks(args.Folder, args.Limit))
+		return encode(v.FindBrokenLinks(args.Folder, args.Limit))
 	case "find_orphan_notes":
 		var args struct {
 			Folder string `json:"folder"`
@@ -715,46 +832,46 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.FindOrphanNotes(args.Folder, args.Limit))
+		return encode(v.FindOrphanNotes(args.Folder, args.Limit))
 	case "vault_context":
 		var args vault.VaultContextParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.VaultContext(args))
+		return encode(v.VaultContext(args))
 	case "create_note":
 		var args vault.CreateNoteParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		p, err := s.v.CreateNote(args)
+		p, err := v.CreateNote(args)
 		return encode(map[string]any{"created": p}, err)
 	case "patch_note":
 		var args vault.PatchNoteParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		p, err := s.v.PatchNote(args)
+		p, err := v.PatchNote(args)
 		return encode(map[string]any{"patched": p}, err)
 	case "update_properties":
 		var args vault.UpdatePropertiesParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		props, err := s.v.UpdateProperties(args)
+		props, err := v.UpdateProperties(args)
 		return encode(map[string]any{"path": args.Path, "frontmatter": props}, err)
 	case "toggle_task":
 		var args vault.ToggleTaskParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.ToggleTask(args))
+		return encode(v.ToggleTask(args))
 	case "daily_append":
 		var args vault.DailyAppendParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		p, err := s.v.DailyAppend(args)
+		p, err := v.DailyAppend(args)
 		return encode(map[string]any{"path": p}, err)
 	case "move_note":
 		var args struct {
@@ -769,7 +886,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if args.UpdateLinks != nil {
 			upd = *args.UpdateLinks
 		}
-		return encode(s.v.MoveNote(args.From, args.To, upd))
+		return encode(v.MoveNote(args.From, args.To, upd))
 	case "trash_note":
 		var args struct {
 			Path string `json:"path"`
@@ -777,19 +894,19 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.TrashNote(args.Path))
+		return encode(v.TrashNote(args.Path))
 	case "rename_tag":
 		var args vault.RenameTagParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.RenameTag(args))
+		return encode(v.RenameTag(args))
 	case "batch_update_properties":
 		var args vault.BatchUpdatePropertiesParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(s.v.BatchUpdateProperties(args))
+		return encode(v.BatchUpdateProperties(args))
 	default:
 		return fmt.Sprintf("unknown tool: %s", name), true
 	}
