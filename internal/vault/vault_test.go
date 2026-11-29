@@ -200,3 +200,67 @@ func TestVaultReadWriteWorkflow(t *testing.T) {
 		t.Fatalf("TrashNote failed: %+v err=%v", trashed, err)
 	}
 }
+
+func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
+	v, err := New(t.TempDir(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := v.CreateNote(CreateNoteParams{
+		Path:        "Sub/Target.md",
+		Frontmatter: map[string]any{"tags": []string{"alpha", "beta"}},
+		Content:     "# Target\n\n## Details\nLine A\n\n## Next\nLine B\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.CreateNote(CreateNoteParams{
+		Path:        "Index.md",
+		Frontmatter: map[string]any{"tags": []string{"alpha"}},
+		Content:     "See [[Target]], [[Sub/Target]], [[Target#Details]], and [[Missing]].\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// GraphNeighbors deduplicates multiple links resolving to the same target.
+	gn, err := v.GraphNeighbors("Index.md")
+	if err != nil {
+		t.Fatalf("GraphNeighbors: %v", err)
+	}
+	if len(gn.OutgoingLinks) != 1 || gn.OutgoingLinks[0] != "Sub/Target.md" {
+		t.Fatalf("expected deduplicated OutgoingLinks [Sub/Target.md], got %v", gn.OutgoingLinks)
+	}
+	if len(gn.UnresolvedLinks) != 1 || gn.UnresolvedLinks[0] != "Missing" {
+		t.Fatalf("expected UnresolvedLinks [Missing], got %v", gn.UnresolvedLinks)
+	}
+
+	// ReadNoteSection returns only the requested heading section.
+	sec, err := v.ReadNoteSection("Sub/Target.md", "Details", false)
+	if err != nil {
+		t.Fatalf("ReadNoteSection: %v", err)
+	}
+	if sec.Body != "## Details\nLine A\n" {
+		t.Fatalf("unexpected section body: %q", sec.Body)
+	}
+	if _, err := v.ReadNoteSection("Sub/Target.md", "DoesNotExist", false); err == nil {
+		t.Fatal("expected error for missing heading")
+	}
+
+	// ListTags counts tags across notes.
+	tags, err := v.ListTags("")
+	if err != nil {
+		t.Fatalf("ListTags: %v", err)
+	}
+	if len(tags) != 2 || tags[0].Tag != "alpha" || tags[0].Count != 2 {
+		t.Fatalf("unexpected ListTags result: %+v", tags)
+	}
+
+	// ListFolders returns folders with note counts.
+	folders, err := v.ListFolders("")
+	if err != nil {
+		t.Fatalf("ListFolders: %v", err)
+	}
+	if len(folders) != 2 || folders[0].Path != "." || folders[1].Path != "Sub" {
+		t.Fatalf("unexpected ListFolders result: %+v", folders)
+	}
+}

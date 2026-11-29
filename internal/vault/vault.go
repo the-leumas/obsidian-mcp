@@ -150,6 +150,11 @@ type NoteResult struct {
 }
 
 func (v *Vault) ReadNote(relPath string, includeBacklinks bool) (NoteResult, error) {
+	return v.ReadNoteSection(relPath, "", includeBacklinks)
+}
+
+// ReadNoteSection reads a note, or only the specified heading section when heading is non-empty.
+func (v *Vault) ReadNoteSection(relPath, heading string, includeBacklinks bool) (NoteResult, error) {
 	absPath, normRel, err := v.guard.ResolveNote(relPath, true, readExts)
 	if err != nil {
 		return NoteResult{}, err
@@ -166,6 +171,15 @@ func (v *Vault) ReadNote(relPath string, includeBacklinks bool) (NoteResult, err
 	props, body, _ := SplitFrontmatter(raw)
 	links := ExtractWikiLinks(body)
 	tags := ExtractTags(props, body)
+
+	if want := strings.TrimSpace(strings.TrimLeft(heading, "#")); want != "" {
+		lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+		startIdx, endIdx, _, ok := findHeadingSection(lines, want)
+		if !ok {
+			return NoteResult{}, fmt.Errorf("heading %q not found", want)
+		}
+		body = strings.TrimRight(strings.Join(lines[startIdx:endIdx], "\n"), "\n") + "\n"
+	}
 
 	backlinks := []string{}
 	if includeBacklinks {
@@ -248,6 +262,73 @@ func (v *Vault) ListNotes(p ListNotesParams) ([]NoteSummary, error) {
 	if len(out) > p.Limit {
 		out = out[:p.Limit]
 	}
+	return out, nil
+}
+
+type TagCount struct {
+	Tag   string `json:"tag"`
+	Count int    `json:"count"`
+}
+
+// ListTags returns all tags used in the vault (or a subfolder) with note counts.
+func (v *Vault) ListTags(folder string) ([]TagCount, error) {
+	startDir, _, err := v.guard.ResolveFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	err = v.walkMarkdown(startDir, func(absPath, _ string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		props, body, _ := SplitFrontmatter(string(rawBytes))
+		for _, t := range ExtractTags(props, body) {
+			counts[t]++
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TagCount, 0, len(counts))
+	for tag, count := range counts {
+		out = append(out, TagCount{Tag: tag, Count: count})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Tag < out[j].Tag
+	})
+	return out, nil
+}
+
+type FolderSummary struct {
+	Path      string `json:"path"`
+	NoteCount int    `json:"note_count"`
+}
+
+// ListFolders returns all folders containing Markdown notes, with note counts.
+func (v *Vault) ListFolders(folder string) ([]FolderSummary, error) {
+	startDir, _, err := v.guard.ResolveFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	err = v.walkMarkdown(startDir, func(_, relSlash string, _ fs.DirEntry) error {
+		dir := path.Dir(relSlash)
+		counts[dir]++
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FolderSummary, 0, len(counts))
+	for dir, count := range counts {
+		out = append(out, FolderSummary{Path: dir, NoteCount: count})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }
 
@@ -370,13 +451,22 @@ func (v *Vault) GraphNeighbors(relPath string) (GraphNeighborsResult, error) {
 
 	resolvedOut := []string{}
 	unresolved := []string{}
+	seenOut := map[string]struct{}{}
+	seenUnresolved := map[string]struct{}{}
 	for _, target := range rawLinks {
 		key := strings.ToLower(strings.TrimSuffix(target, ".md"))
 		if p, ok := existingByRel[key]; ok {
-			resolvedOut = append(resolvedOut, p)
+			if _, dup := seenOut[p]; !dup {
+				seenOut[p] = struct{}{}
+				resolvedOut = append(resolvedOut, p)
+			}
 		} else if p, ok := existingByBase[strings.ToLower(path.Base(key))]; ok {
-			resolvedOut = append(resolvedOut, p)
-		} else {
+			if _, dup := seenOut[p]; !dup {
+				seenOut[p] = struct{}{}
+				resolvedOut = append(resolvedOut, p)
+			}
+		} else if _, dup := seenUnresolved[target]; !dup {
+			seenUnresolved[target] = struct{}{}
 			unresolved = append(unresolved, target)
 		}
 	}
@@ -502,12 +592,9 @@ func (v *Vault) PatchNote(p PatchNoteParams) (string, error) {
 	return normRel, nil
 }
 
-func patchHeadingSection(body, targetHeading, content string, replace bool) (string, error) {
+func findHeadingSection(lines []string, targetHeading string) (startIdx, endIdx, startLevel int, ok bool) {
 	want := strings.TrimSpace(strings.TrimLeft(targetHeading, "#"))
-	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
-
-	startIdx := -1
-	startLevel := 0
+	startIdx = -1
 	for i, line := range lines {
 		m := headingRe.FindStringSubmatch(line)
 		if len(m) == 3 && strings.EqualFold(strings.TrimSpace(m[2]), want) {
@@ -517,15 +604,25 @@ func patchHeadingSection(body, targetHeading, content string, replace bool) (str
 		}
 	}
 	if startIdx == -1 {
-		return "", fmt.Errorf("heading %q not found", want)
+		return 0, 0, 0, false
 	}
-
-	endIdx := len(lines)
+	endIdx = len(lines)
 	for i := startIdx + 1; i < len(lines); i++ {
 		if m := headingRe.FindStringSubmatch(lines[i]); len(m) == 3 && len(m[1]) <= startLevel {
 			endIdx = i
 			break
 		}
+	}
+	return startIdx, endIdx, startLevel, true
+}
+
+func patchHeadingSection(body, targetHeading, content string, replace bool) (string, error) {
+	want := strings.TrimSpace(strings.TrimLeft(targetHeading, "#"))
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+
+	startIdx, endIdx, _, ok := findHeadingSection(lines, want)
+	if !ok {
+		return "", fmt.Errorf("heading %q not found", want)
 	}
 
 	insertLines := strings.Split(strings.TrimRight(strings.ReplaceAll(content, "\r\n", "\n"), "\n"), "\n")

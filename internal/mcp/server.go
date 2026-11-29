@@ -101,6 +101,7 @@ func Tools() []ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"path":              map[string]any{"type": "string", "description": "Vault-relative path to the note (e.g. 'Projects/Paragon.md' or 'Projects/Paragon')."},
+					"heading":           map[string]any{"type": "string", "description": "Optional heading text to read only that section instead of the entire note."},
 					"include_backlinks": map[string]any{"type": "boolean", "description": "Include incoming backlinks from other notes (default true)."},
 				},
 				"required": []string{"path"},
@@ -123,6 +124,40 @@ func Tools() []ToolDef {
 					"tag":     map[string]any{"type": "string", "description": "Optional tag filter."},
 					"sort_by": map[string]any{"type": "string", "enum": []string{"modified", "name"}, "description": "Sort order (default 'modified')."},
 					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum notes to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "list_tags",
+			Description: "List all tags used in the vault or a subfolder with note counts.",
+			Annotations: ToolAnnotations{
+				Title:           "List tags",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope tag counting."},
+				},
+			},
+		},
+		{
+			Name:        "list_folders",
+			Description: "List folders containing Markdown notes in the vault or a subfolder with note counts.",
+			Annotations: ToolAnnotations{
+				Title:           "List folders",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope folder listing."},
 				},
 			},
 		},
@@ -417,6 +452,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 	case "read_note":
 		var args struct {
 			Path             string `json:"path"`
+			Heading          string `json:"heading"`
 			IncludeBacklinks *bool  `json:"include_backlinks"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -426,13 +462,29 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if args.IncludeBacklinks != nil {
 			inc = *args.IncludeBacklinks
 		}
-		return encode(s.v.ReadNote(args.Path, inc))
+		return encode(s.v.ReadNoteSection(args.Path, args.Heading, inc))
 	case "list_notes":
 		var args vault.ListNotesParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
 		return encode(s.v.ListNotes(args))
+	case "list_tags":
+		var args struct {
+			Folder string `json:"folder"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.ListTags(args.Folder))
+	case "list_folders":
+		var args struct {
+			Folder string `json:"folder"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.ListFolders(args.Folder))
 	case "query_tasks":
 		var args vault.QueryTasksParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
