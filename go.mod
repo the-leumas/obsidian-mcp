@@ -1,4 +1,4 @@
-module obsidian-mcp
+module github.com/the-leumas/obsidian-mcp
 
 go 1.24
 

@@ -2,12 +2,13 @@ package mcp
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"sync"
 
-	"obsidian-mcp/internal/vault"
+	"github.com/the-leumas/obsidian-mcp/internal/vault"
 )
 
 const (
@@ -15,6 +16,22 @@ const (
 	ServerVersion   = "0.1.0"
 	ProtocolVersion = "2024-11-05"
 )
+
+// Original geometric knowledge-vault SVG icon (document + connected graph nodes),
+// avoiding third-party trademarked app logos.
+const serverIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">` +
+	`<rect x="2" y="2" width="20" height="20" rx="5" fill="#4338CA"/>` +
+	`<path d="M7 7.5C7 6.67 7.67 6 8.5 6H13L17 10V16.5C17 17.33 16.33 18 15.5 18H8.5C7.67 18 7 17.33 7 16.5V7.5Z" stroke="#E0E7FF" stroke-width="1.5" stroke-linejoin="round"/>` +
+	`<path d="M13 6V10H17" stroke="#E0E7FF" stroke-width="1.5" stroke-linejoin="round"/>` +
+	`<circle cx="10" cy="13.5" r="1.2" fill="#A5B4FC"/>` +
+	`<circle cx="14" cy="12" r="1.2" fill="#A5B4FC"/>` +
+	`<circle cx="13.5" cy="15.5" r="1.2" fill="#A5B4FC"/>` +
+	`<path d="M11 13.1L13 12.4M11 14L12.5 15M13.8 13.1L13.6 14.4" stroke="#E0E7FF" stroke-width="1.1" stroke-linecap="round"/>` +
+	`</svg>`
+
+func serverIconDataURI() string {
+	return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(serverIconSVG))
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -120,10 +137,11 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"folder":  map[string]any{"type": "string", "description": "Optional vault-relative folder to list."},
-					"tag":     map[string]any{"type": "string", "description": "Optional tag filter."},
-					"sort_by": map[string]any{"type": "string", "enum": []string{"modified", "name"}, "description": "Sort order (default 'modified')."},
-					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum notes to return (default 100)."},
+					"folder":          map[string]any{"type": "string", "description": "Optional vault-relative folder to list."},
+					"tag":             map[string]any{"type": "string", "description": "Optional tag filter."},
+					"sort_by":         map[string]any{"type": "string", "enum": []string{"modified", "oldest", "name"}, "description": "Sort order (default 'modified')."},
+					"modified_before": map[string]any{"type": "string", "description": "Optional RFC3339 or YYYY-MM-DD cutoff to find stale notes modified before this time."},
+					"limit":           map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum notes to return (default 100)."},
 				},
 			},
 		},
@@ -197,6 +215,118 @@ func Tools() []ToolDef {
 					"path": map[string]any{"type": "string", "description": "Vault-relative path to the note."},
 				},
 				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "get_note_outline",
+			Description: "Return the heading structure (level, text, and 1-based line number) for a Markdown note.",
+			Annotations: ToolAnnotations{
+				Title:           "Get note outline",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "batch_read_notes",
+			Description: "Read up to 20 notes in one call with bounded body sizes per note.",
+			Annotations: ToolAnnotations{
+				Title:           "Batch read notes",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"paths":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 20, "description": "Vault-relative paths to read."},
+					"include_backlinks":  map[string]any{"type": "boolean", "description": "Include incoming backlinks per note (default false)."},
+					"max_bytes_per_note": map[string]any{"type": "integer", "minimum": 256, "maximum": 131072, "description": "Maximum body bytes per note before truncation (default 32768)."},
+				},
+				"required": []string{"paths"},
+			},
+		},
+		{
+			Name:        "get_vault_stats",
+			Description: "Return note, folder, tag, link, broken-link, and orphan counts for the vault or a subfolder.",
+			Annotations: ToolAnnotations{
+				Title:           "Get vault stats",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope stats."},
+				},
+			},
+		},
+		{
+			Name:        "find_broken_links",
+			Description: "Find unresolved [[wikilinks]] across the vault or a subfolder.",
+			Annotations: ToolAnnotations{
+				Title:           "Find broken links",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the scan."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum broken links to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "find_orphan_notes",
+			Description: "Find Markdown notes with no incoming wikilinks from any other note.",
+			Annotations: ToolAnnotations{
+				Title:           "Find orphan notes",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the scan."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum orphan notes to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "vault_context",
+			Description: "Gather a compact, scored context package for a topic: top matching notes, snippets, graph links, related folders, shared tags, and unresolved links.",
+			Annotations: ToolAnnotations{
+				Title:           "Vault context",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"topic":            map[string]any{"type": "string", "description": "Topic, project, or keyword to gather context for."},
+					"folder":           map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the search."},
+					"limit":            map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum matching notes to return (default 8)."},
+					"include_snippets": map[string]any{"type": "boolean", "description": "Include matching line snippets per note (default true)."},
+				},
+				"required": []string{"topic"},
 			},
 		},
 		{
@@ -341,6 +471,46 @@ func Tools() []ToolDef {
 				"required": []string{"path"},
 			},
 		},
+		{
+			Name:        "rename_tag",
+			Description: "Rename a tag across YAML frontmatter and inline #tags in the vault or a subfolder.",
+			Annotations: ToolAnnotations{
+				Title:           "Rename tag",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"old_tag": map[string]any{"type": "string", "description": "Existing tag name (with or without leading #)."},
+					"new_tag": map[string]any{"type": "string", "description": "Replacement tag name (with or without leading #)."},
+					"folder":  map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the rename."},
+				},
+				"required": []string{"old_tag", "new_tag"},
+			},
+		},
+		{
+			Name:        "batch_update_properties",
+			Description: "Merge or remove YAML frontmatter properties across up to 50 notes in one call.",
+			Annotations: ToolAnnotations{
+				Title:           "Batch update properties",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 50, "description": "Vault-relative paths to update."},
+					"set":    map[string]any{"type": "object", "description": "Frontmatter keys and values to set or overwrite."},
+					"remove": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Frontmatter keys to delete."},
+				},
+				"required": []string{"paths"},
+			},
+		},
 	}
 }
 
@@ -386,6 +556,13 @@ func (s *Server) handle(req rpcRequest) rpcResponse {
 				"serverInfo": map[string]any{
 					"name":    ServerName,
 					"version": ServerVersion,
+					"icons": []map[string]any{
+						{
+							"src":      serverIconDataURI(),
+							"mimeType": "image/svg+xml",
+							"sizes":    []string{"any"},
+						},
+					},
 				},
 			},
 		}
@@ -499,6 +676,52 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 			return "invalid arguments: " + err.Error(), true
 		}
 		return encode(s.v.GraphNeighbors(args.Path))
+	case "get_note_outline":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.GetNoteOutline(args.Path))
+	case "batch_read_notes":
+		var args vault.BatchReadParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.BatchReadNotes(args))
+	case "get_vault_stats":
+		var args struct {
+			Folder string `json:"folder"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.GetVaultStats(args.Folder))
+	case "find_broken_links":
+		var args struct {
+			Folder string `json:"folder"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.FindBrokenLinks(args.Folder, args.Limit))
+	case "find_orphan_notes":
+		var args struct {
+			Folder string `json:"folder"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.FindOrphanNotes(args.Folder, args.Limit))
+	case "vault_context":
+		var args vault.VaultContextParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.VaultContext(args))
 	case "create_note":
 		var args vault.CreateNoteParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -555,6 +778,18 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 			return "invalid arguments: " + err.Error(), true
 		}
 		return encode(s.v.TrashNote(args.Path))
+	case "rename_tag":
+		var args vault.RenameTagParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.RenameTag(args))
+	case "batch_update_properties":
+		var args vault.BatchUpdatePropertiesParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.BatchUpdateProperties(args))
 	default:
 		return fmt.Sprintf("unknown tool: %s", name), true
 	}

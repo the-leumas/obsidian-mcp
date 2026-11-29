@@ -263,4 +263,80 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 	if len(folders) != 2 || folders[0].Path != "." || folders[1].Path != "Sub" {
 		t.Fatalf("unexpected ListFolders result: %+v", folders)
 	}
+
+	// GetNoteOutline skips fenced code blocks and returns 1-based line numbers.
+	if _, err := v.CreateNote(CreateNoteParams{
+		Path:        "Outline.md",
+		Frontmatter: map[string]any{"title": "Outline"},
+		Content:     "# Top\n```md\n## NotAHeading\n```\n## RealSection\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	outline, err := v.GetNoteOutline("Outline.md")
+	if err != nil {
+		t.Fatalf("GetNoteOutline: %v", err)
+	}
+	if len(outline.Headings) != 2 || outline.Headings[0].Text != "Top" || outline.Headings[1].Text != "RealSection" {
+		t.Fatalf("unexpected outline: %+v", outline.Headings)
+	}
+
+	// BatchReadNotes reads multiple notes and reports per-item errors cleanly.
+	batch, err := v.BatchReadNotes(BatchReadParams{
+		Paths:           []string{"Index.md", "DoesNotExist.md"},
+		MaxBytesPerNote: 512,
+	})
+	if err != nil {
+		t.Fatalf("BatchReadNotes: %v", err)
+	}
+	if len(batch) != 2 || batch[0].Note == nil || batch[1].Error == "" {
+		t.Fatalf("unexpected BatchReadNotes result: %+v", batch)
+	}
+
+	// GetVaultStats, FindBrokenLinks, FindOrphanNotes.
+	stats, err := v.GetVaultStats("")
+	if err != nil {
+		t.Fatalf("GetVaultStats: %v", err)
+	}
+	if stats.NoteCount != 3 || stats.BrokenLinkCount != 1 || stats.OrphanCount != 2 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	broken, err := v.FindBrokenLinks("", 50)
+	if err != nil || len(broken) != 1 || broken[0].Target != "Missing" {
+		t.Fatalf("unexpected FindBrokenLinks: %+v err=%v", broken, err)
+	}
+	orphans, err := v.FindOrphanNotes("", 50)
+	if err != nil || len(orphans) != 2 {
+		t.Fatalf("unexpected FindOrphanNotes: %+v err=%v", orphans, err)
+	}
+
+	// VaultContext gathers scored matches, folders, shared tags, and unresolved links.
+	ctxRes, err := v.VaultContext(VaultContextParams{Topic: "Target"})
+	if err != nil {
+		t.Fatalf("VaultContext: %v", err)
+	}
+	if len(ctxRes.Matches) < 2 || ctxRes.Matches[0].Path != "Sub/Target.md" {
+		t.Fatalf("unexpected VaultContext matches: %+v", ctxRes.Matches)
+	}
+
+	// RenameTag updates both frontmatter and inline tags.
+	if _, err := v.PatchNote(PatchNoteParams{
+		Path:    "Outline.md",
+		Mode:    "append",
+		Content: "Inline #alpha tag\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	renamed, err := v.RenameTag(RenameTagParams{OldTag: "alpha", NewTag: "gamma"})
+	if err != nil || renamed.Count != 3 {
+		t.Fatalf("unexpected RenameTag: %+v err=%v", renamed, err)
+	}
+
+	// BatchUpdateProperties updates frontmatter across multiple notes.
+	batchedProps, err := v.BatchUpdateProperties(BatchUpdatePropertiesParams{
+		Paths: []string{"Index.md", "Outline.md"},
+		Set:   map[string]any{"reviewed": true},
+	})
+	if err != nil || len(batchedProps) != 2 || batchedProps[0].Error != "" || batchedProps[1].Error != "" {
+		t.Fatalf("unexpected BatchUpdateProperties: %+v err=%v", batchedProps, err)
+	}
 }

@@ -207,15 +207,34 @@ type NoteSummary struct {
 }
 
 type ListNotesParams struct {
-	Folder string `json:"folder,omitempty"`
-	Tag    string `json:"tag,omitempty"`
-	SortBy string `json:"sort_by,omitempty"` // "modified" | "name"
-	Limit  int    `json:"limit,omitempty"`
+	Folder         string `json:"folder,omitempty"`
+	Tag            string `json:"tag,omitempty"`
+	SortBy         string `json:"sort_by,omitempty"`         // "modified" | "oldest" | "name"
+	ModifiedBefore string `json:"modified_before,omitempty"` // RFC3339 or YYYY-MM-DD
+	Limit          int    `json:"limit,omitempty"`
+}
+
+func parseTimeFilter(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("invalid modified_before timestamp %q (use RFC3339 or YYYY-MM-DD)", raw)
 }
 
 func (v *Vault) ListNotes(p ListNotesParams) ([]NoteSummary, error) {
 	if p.Limit <= 0 || p.Limit > 500 {
 		p.Limit = 100
+	}
+	beforeTime, err := parseTimeFilter(p.ModifiedBefore)
+	if err != nil {
+		return nil, err
 	}
 	startDir, _, err := v.guard.ResolveFolder(p.Folder)
 	if err != nil {
@@ -227,6 +246,9 @@ func (v *Vault) ListNotes(p ListNotesParams) ([]NoteSummary, error) {
 	err = v.walkMarkdown(startDir, func(absPath, relSlash string, d fs.DirEntry) error {
 		info, iErr := d.Info()
 		if iErr != nil {
+			return nil
+		}
+		if !beforeTime.IsZero() && !info.ModTime().Before(beforeTime) {
 			return nil
 		}
 		var tags []string
@@ -254,9 +276,12 @@ func (v *Vault) ListNotes(p ListNotesParams) ([]NoteSummary, error) {
 		return nil, err
 	}
 
-	if p.SortBy == "name" {
+	switch p.SortBy {
+	case "name":
 		sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	} else {
+	case "oldest":
+		sort.Slice(out, func(i, j int) bool { return out[i].modTime.Before(out[j].modTime) })
+	default:
 		sort.Slice(out, func(i, j int) bool { return out[i].modTime.After(out[j].modTime) })
 	}
 	if len(out) > p.Limit {
@@ -424,6 +449,39 @@ type GraphNeighborsResult struct {
 	UnresolvedLinks []string `json:"unresolved_links"`
 }
 
+type noteIndex struct {
+	existingByRel  map[string]string
+	existingByBase map[string]string
+}
+
+func (v *Vault) indexMarkdownNotes() noteIndex {
+	idx := noteIndex{
+		existingByRel:  map[string]string{},
+		existingByBase: map[string]string{},
+	}
+	_ = v.walkMarkdown(v.guard.Root(), func(_ string, relSlash string, _ fs.DirEntry) error {
+		noExt := strings.TrimSuffix(relSlash, ".md")
+		idx.existingByRel[strings.ToLower(noExt)] = relSlash
+		base := strings.ToLower(path.Base(noExt))
+		if _, dup := idx.existingByBase[base]; !dup {
+			idx.existingByBase[base] = relSlash
+		}
+		return nil
+	})
+	return idx
+}
+
+func (idx noteIndex) resolveTarget(target string) (string, bool) {
+	key := strings.ToLower(strings.TrimSuffix(target, ".md"))
+	if p, ok := idx.existingByRel[key]; ok {
+		return p, true
+	}
+	if p, ok := idx.existingByBase[strings.ToLower(path.Base(key))]; ok {
+		return p, true
+	}
+	return "", false
+}
+
 func (v *Vault) GraphNeighbors(relPath string) (GraphNeighborsResult, error) {
 	absPath, normRel, err := v.guard.ResolveNote(relPath, true, writeExts)
 	if err != nil {
@@ -436,31 +494,13 @@ func (v *Vault) GraphNeighbors(relPath string) (GraphNeighborsResult, error) {
 	_, body, _ := SplitFrontmatter(string(rawBytes))
 	rawLinks := ExtractWikiLinks(body)
 
-	// Index all existing notes by normalized path (without .md) and basename (without .md).
-	existingByRel := map[string]string{}
-	existingByBase := map[string]string{}
-	_ = v.walkMarkdown(v.guard.Root(), func(_ string, relSlash string, _ fs.DirEntry) error {
-		noExt := strings.TrimSuffix(relSlash, ".md")
-		existingByRel[strings.ToLower(noExt)] = relSlash
-		base := strings.ToLower(path.Base(noExt))
-		if _, dup := existingByBase[base]; !dup {
-			existingByBase[base] = relSlash
-		}
-		return nil
-	})
-
+	idx := v.indexMarkdownNotes()
 	resolvedOut := []string{}
 	unresolved := []string{}
 	seenOut := map[string]struct{}{}
 	seenUnresolved := map[string]struct{}{}
 	for _, target := range rawLinks {
-		key := strings.ToLower(strings.TrimSuffix(target, ".md"))
-		if p, ok := existingByRel[key]; ok {
-			if _, dup := seenOut[p]; !dup {
-				seenOut[p] = struct{}{}
-				resolvedOut = append(resolvedOut, p)
-			}
-		} else if p, ok := existingByBase[strings.ToLower(path.Base(key))]; ok {
+		if p, ok := idx.resolveTarget(target); ok {
 			if _, dup := seenOut[p]; !dup {
 				seenOut[p] = struct{}{}
 				resolvedOut = append(resolvedOut, p)
@@ -483,6 +523,470 @@ func (v *Vault) GraphNeighbors(relPath string) (GraphNeighborsResult, error) {
 		OutgoingLinks:   resolvedOut,
 		Backlinks:       backlinks,
 		UnresolvedLinks: unresolved,
+	}, nil
+}
+
+type OutlineHeading struct {
+	Level int    `json:"level"`
+	Text  string `json:"text"`
+	Line  int    `json:"line"`
+}
+
+type NoteOutlineResult struct {
+	Path     string           `json:"path"`
+	Headings []OutlineHeading `json:"headings"`
+}
+
+// GetNoteOutline returns the heading structure and 1-based line numbers for a note.
+func (v *Vault) GetNoteOutline(relPath string) (NoteOutlineResult, error) {
+	absPath, normRel, err := v.guard.ResolveNote(relPath, true, readExts)
+	if err != nil {
+		return NoteOutlineResult{}, err
+	}
+	rawBytes, err := os.ReadFile(absPath)
+	if err != nil {
+		return NoteOutlineResult{}, err
+	}
+	raw := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
+	_, body, hasFM := SplitFrontmatter(raw)
+	lineOffset := 0
+	if hasFM {
+		prefix := raw[:len(raw)-len(body)]
+		lineOffset = strings.Count(prefix, "\n")
+	}
+
+	headings := []OutlineHeading{}
+	inFence := false
+	for i, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if m := headingRe.FindStringSubmatch(line); len(m) == 3 {
+			headings = append(headings, OutlineHeading{
+				Level: len(m[1]),
+				Text:  strings.TrimSpace(m[2]),
+				Line:  lineOffset + i + 1,
+			})
+		}
+	}
+
+	return NoteOutlineResult{
+		Path:     normRel,
+		Headings: headings,
+	}, nil
+}
+
+type BatchReadParams struct {
+	Paths            []string `json:"paths"`
+	IncludeBacklinks bool     `json:"include_backlinks,omitempty"`
+	MaxBytesPerNote  int      `json:"max_bytes_per_note,omitempty"`
+}
+
+type BatchReadItem struct {
+	Path      string      `json:"path"`
+	Note      *NoteResult `json:"note,omitempty"`
+	Truncated bool        `json:"truncated,omitempty"`
+	Error     string      `json:"error,omitempty"`
+}
+
+// BatchReadNotes reads up to 20 notes in one call with bounded body size per note.
+func (v *Vault) BatchReadNotes(p BatchReadParams) ([]BatchReadItem, error) {
+	if len(p.Paths) == 0 {
+		return nil, errors.New("paths is required")
+	}
+	if len(p.Paths) > 20 {
+		return nil, errors.New("paths exceeds maximum of 20")
+	}
+	maxBytes := p.MaxBytesPerNote
+	if maxBytes <= 0 || maxBytes > 131072 {
+		maxBytes = 32768
+	}
+	out := make([]BatchReadItem, 0, len(p.Paths))
+	for _, rawPath := range p.Paths {
+		note, err := v.ReadNoteSection(rawPath, "", p.IncludeBacklinks)
+		if err != nil {
+			out = append(out, BatchReadItem{Path: rawPath, Error: err.Error()})
+			continue
+		}
+		truncated := false
+		if len(note.Body) > maxBytes {
+			note.Body = note.Body[:maxBytes]
+			truncated = true
+		}
+		out = append(out, BatchReadItem{
+			Path:      note.Path,
+			Note:      &note,
+			Truncated: truncated,
+		})
+	}
+	return out, nil
+}
+
+type VaultStatsResult struct {
+	NoteCount       int `json:"note_count"`
+	FolderCount     int `json:"folder_count"`
+	TagCount        int `json:"tag_count"`
+	TotalLinks      int `json:"total_links"`
+	BrokenLinkCount int `json:"broken_link_count"`
+	OrphanCount     int `json:"orphan_count"`
+}
+
+// GetVaultStats returns note, folder, tag, link, broken-link, and orphan counts.
+func (v *Vault) GetVaultStats(folder string) (VaultStatsResult, error) {
+	startDir, _, err := v.guard.ResolveFolder(folder)
+	if err != nil {
+		return VaultStatsResult{}, err
+	}
+	idx := v.indexMarkdownNotes()
+	incoming := map[string]struct{}{}
+	_ = v.walkMarkdown(v.guard.Root(), func(absPath, relSlash string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		_, body, _ := SplitFrontmatter(string(rawBytes))
+		for _, target := range ExtractWikiLinks(body) {
+			if p, ok := idx.resolveTarget(target); ok && p != relSlash {
+				incoming[p] = struct{}{}
+			}
+		}
+		return nil
+	})
+
+	folders := map[string]struct{}{}
+	tags := map[string]struct{}{}
+	var stats VaultStatsResult
+	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
+		stats.NoteCount++
+		folders[path.Dir(relSlash)] = struct{}{}
+		if _, hasIn := incoming[relSlash]; !hasIn {
+			stats.OrphanCount++
+		}
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		props, body, _ := SplitFrontmatter(string(rawBytes))
+		for _, t := range ExtractTags(props, body) {
+			tags[t] = struct{}{}
+		}
+		for _, target := range ExtractWikiLinks(body) {
+			stats.TotalLinks++
+			if _, ok := idx.resolveTarget(target); !ok {
+				stats.BrokenLinkCount++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return VaultStatsResult{}, err
+	}
+	stats.FolderCount = len(folders)
+	stats.TagCount = len(tags)
+	return stats, nil
+}
+
+type BrokenLink struct {
+	SourcePath string `json:"source_path"`
+	Target     string `json:"target"`
+}
+
+// FindBrokenLinks returns unresolved [[wikilinks]] across the vault or a subfolder.
+func (v *Vault) FindBrokenLinks(folder string, limit int) ([]BrokenLink, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	startDir, _, err := v.guard.ResolveFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	idx := v.indexMarkdownNotes()
+	out := []BrokenLink{}
+	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		_, body, _ := SplitFrontmatter(string(rawBytes))
+		for _, target := range ExtractWikiLinks(body) {
+			if _, ok := idx.resolveTarget(target); !ok {
+				out = append(out, BrokenLink{SourcePath: relSlash, Target: target})
+				if len(out) >= limit {
+					return fs.SkipAll
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.SkipAll) {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FindOrphanNotes returns notes with no incoming wikilinks from any other note.
+func (v *Vault) FindOrphanNotes(folder string, limit int) ([]NoteSummary, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	startDir, _, err := v.guard.ResolveFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	idx := v.indexMarkdownNotes()
+	incoming := map[string]struct{}{}
+	_ = v.walkMarkdown(v.guard.Root(), func(absPath, relSlash string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		_, body, _ := SplitFrontmatter(string(rawBytes))
+		for _, target := range ExtractWikiLinks(body) {
+			if p, ok := idx.resolveTarget(target); ok && p != relSlash {
+				incoming[p] = struct{}{}
+			}
+		}
+		return nil
+	})
+
+	out := []NoteSummary{}
+	err = v.walkMarkdown(startDir, func(_ string, relSlash string, d fs.DirEntry) error {
+		if _, hasIn := incoming[relSlash]; hasIn {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return nil
+		}
+		out = append(out, NoteSummary{
+			Path:       relSlash,
+			SizeBytes:  info.Size(),
+			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+			modTime:    info.ModTime(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+type VaultContextParams struct {
+	Topic           string `json:"topic"`
+	Folder          string `json:"folder,omitempty"`
+	Limit           int    `json:"limit,omitempty"`
+	IncludeSnippets *bool  `json:"include_snippets,omitempty"`
+}
+
+type ContextSnippet struct {
+	Line    int    `json:"line"`
+	Snippet string `json:"snippet"`
+}
+
+type ContextNoteMatch struct {
+	Path          string           `json:"path"`
+	Score         int              `json:"score"`
+	Tags          []string         `json:"tags,omitempty"`
+	Snippets      []ContextSnippet `json:"snippets,omitempty"`
+	OutgoingLinks []string         `json:"outgoing_links,omitempty"`
+	Backlinks     []string         `json:"backlinks,omitempty"`
+}
+
+type VaultContextResult struct {
+	Topic           string             `json:"topic"`
+	Matches         []ContextNoteMatch `json:"matches"`
+	RelatedFolders  []string           `json:"related_folders"`
+	SharedTags      []TagCount         `json:"shared_tags"`
+	UnresolvedLinks []string           `json:"unresolved_links"`
+}
+
+// VaultContext gathers a compact, scored context package for a topic in one call.
+func (v *Vault) VaultContext(p VaultContextParams) (VaultContextResult, error) {
+	topic := strings.TrimSpace(p.Topic)
+	if topic == "" {
+		return VaultContextResult{}, errors.New("topic is required")
+	}
+	limit := p.Limit
+	if limit <= 0 || limit > 20 {
+		limit = 8
+	}
+	includeSnippets := true
+	if p.IncludeSnippets != nil {
+		includeSnippets = *p.IncludeSnippets
+	}
+	startDir, _, err := v.guard.ResolveFolder(p.Folder)
+	if err != nil {
+		return VaultContextResult{}, err
+	}
+
+	idx := v.indexMarkdownNotes()
+	backlinksMap := map[string][]string{}
+	_ = v.walkMarkdown(v.guard.Root(), func(absPath, relSlash string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		_, body, _ := SplitFrontmatter(string(rawBytes))
+		for _, target := range ExtractWikiLinks(body) {
+			if resolved, ok := idx.resolveTarget(target); ok && resolved != relSlash {
+				backlinksMap[resolved] = append(backlinksMap[resolved], relSlash)
+			}
+		}
+		return nil
+	})
+
+	lowerTopic := strings.ToLower(topic)
+	type scoredEntry struct {
+		match      ContextNoteMatch
+		unresolved []string
+	}
+	candidates := []scoredEntry{}
+
+	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		raw := string(rawBytes)
+		props, body, _ := SplitFrontmatter(raw)
+		tags := ExtractTags(props, body)
+
+		score := 0
+		base := strings.ToLower(strings.TrimSuffix(path.Base(relSlash), ".md"))
+		if base == lowerTopic {
+			score += 20
+		} else if strings.Contains(strings.ToLower(relSlash), lowerTopic) {
+			score += 10
+		}
+		for _, t := range tags {
+			if strings.EqualFold(t, topic) || strings.Contains(strings.ToLower(t), lowerTopic) {
+				score += 8
+				break
+			}
+		}
+
+		snippets := []ContextSnippet{}
+		lineHits := 0
+		for i, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+			if strings.Contains(strings.ToLower(line), lowerTopic) {
+				lineHits++
+				if includeSnippets && len(snippets) < 3 {
+					snippets = append(snippets, ContextSnippet{
+						Line:    i + 1,
+						Snippet: strings.TrimSpace(line),
+					})
+				}
+			}
+		}
+		if lineHits > 10 {
+			score += 20
+		} else {
+			score += lineHits * 2
+		}
+		if score == 0 {
+			return nil
+		}
+
+		seenOut := map[string]struct{}{}
+		seenUnres := map[string]struct{}{}
+		outLinks := []string{}
+		unresLinks := []string{}
+		for _, target := range ExtractWikiLinks(body) {
+			if resolved, ok := idx.resolveTarget(target); ok {
+				if _, dup := seenOut[resolved]; !dup {
+					seenOut[resolved] = struct{}{}
+					outLinks = append(outLinks, resolved)
+				}
+			} else if _, dup := seenUnres[target]; !dup {
+				seenUnres[target] = struct{}{}
+				unresLinks = append(unresLinks, target)
+			}
+		}
+		sort.Strings(outLinks)
+		bl := backlinksMap[relSlash]
+		sort.Strings(bl)
+
+		candidates = append(candidates, scoredEntry{
+			match: ContextNoteMatch{
+				Path:          relSlash,
+				Score:         score,
+				Tags:          tags,
+				Snippets:      snippets,
+				OutgoingLinks: outLinks,
+				Backlinks:     bl,
+			},
+			unresolved: unresLinks,
+		})
+		return nil
+	})
+	if err != nil {
+		return VaultContextResult{}, err
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].match.Score != candidates[j].match.Score {
+			return candidates[i].match.Score > candidates[j].match.Score
+		}
+		return candidates[i].match.Path < candidates[j].match.Path
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+
+	matches := make([]ContextNoteMatch, 0, len(candidates))
+	folderSet := map[string]struct{}{}
+	tagCounts := map[string]int{}
+	unresSet := map[string]struct{}{}
+	for _, c := range candidates {
+		matches = append(matches, c.match)
+		folderSet[path.Dir(c.match.Path)] = struct{}{}
+		for _, t := range c.match.Tags {
+			tagCounts[t]++
+		}
+		for _, u := range c.unresolved {
+			unresSet[u] = struct{}{}
+		}
+	}
+
+	relatedFolders := make([]string, 0, len(folderSet))
+	for f := range folderSet {
+		relatedFolders = append(relatedFolders, f)
+	}
+	sort.Strings(relatedFolders)
+
+	sharedTags := make([]TagCount, 0, len(tagCounts))
+	for t, c := range tagCounts {
+		sharedTags = append(sharedTags, TagCount{Tag: t, Count: c})
+	}
+	sort.Slice(sharedTags, func(i, j int) bool {
+		if sharedTags[i].Count != sharedTags[j].Count {
+			return sharedTags[i].Count > sharedTags[j].Count
+		}
+		return sharedTags[i].Tag < sharedTags[j].Tag
+	})
+
+	unresolvedLinks := make([]string, 0, len(unresSet))
+	for u := range unresSet {
+		unresolvedLinks = append(unresolvedLinks, u)
+	}
+	sort.Strings(unresolvedLinks)
+
+	return VaultContextResult{
+		Topic:           topic,
+		Matches:         matches,
+		RelatedFolders:  relatedFolders,
+		SharedTags:      sharedTags,
+		UnresolvedLinks: unresolvedLinks,
 	}, nil
 }
 
@@ -893,6 +1397,203 @@ func (v *Vault) TrashNote(relPath string) (TrashNoteResult, error) {
 		Path:      normRel,
 		TrashedTo: ".trash/" + safeName,
 	}, nil
+}
+
+type RenameTagParams struct {
+	OldTag string `json:"old_tag"`
+	NewTag string `json:"new_tag"`
+	Folder string `json:"folder,omitempty"`
+}
+
+type RenameTagResult struct {
+	OldTag       string   `json:"old_tag"`
+	NewTag       string   `json:"new_tag"`
+	UpdatedNotes []string `json:"updated_notes"`
+	Count        int      `json:"count"`
+}
+
+// RenameTag renames a tag in both YAML frontmatter and inline #tags across notes.
+func (v *Vault) RenameTag(p RenameTagParams) (RenameTagResult, error) {
+	oldTag := strings.TrimPrefix(strings.TrimSpace(p.OldTag), "#")
+	newTag := strings.TrimPrefix(strings.TrimSpace(p.NewTag), "#")
+	if oldTag == "" || newTag == "" {
+		return RenameTagResult{}, errors.New("old_tag and new_tag are required")
+	}
+	if strings.ContainsAny(newTag, " \t\r\n") {
+		return RenameTagResult{}, errors.New("new_tag must not contain whitespace")
+	}
+	if oldTag == newTag {
+		return RenameTagResult{OldTag: oldTag, NewTag: newTag, UpdatedNotes: []string{}}, nil
+	}
+	startDir, _, err := v.guard.ResolveFolder(p.Folder)
+	if err != nil {
+		return RenameTagResult{}, err
+	}
+
+	tagTokenRe := regexp.MustCompile(`(^|[\s(])#` + regexp.QuoteMeta(oldTag) + `\b`)
+	updated := []string{}
+
+	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
+		rawBytes, rErr := os.ReadFile(absPath)
+		if rErr != nil {
+			return nil
+		}
+		raw := string(rawBytes)
+		props, body, hasFM := SplitFrontmatter(raw)
+
+		fmChanged := false
+		if hasFM && props != nil {
+			for _, key := range []string{"tags", "tag"} {
+				val, ok := props[key]
+				if !ok || val == nil {
+					continue
+				}
+				switch tv := val.(type) {
+				case string:
+					parts := strings.FieldsFunc(tv, func(r rune) bool { return r == ',' || r == ' ' })
+					var out []string
+					seen := map[string]bool{}
+					localChanged := false
+					for _, part := range parts {
+						clean := strings.TrimPrefix(strings.TrimSpace(part), "#")
+						if clean == oldTag {
+							clean = newTag
+							localChanged = true
+						}
+						if clean != "" && !seen[clean] {
+							seen[clean] = true
+							out = append(out, clean)
+						}
+					}
+					if localChanged {
+						props[key] = out
+						fmChanged = true
+					}
+				case []any:
+					var out []string
+					seen := map[string]bool{}
+					localChanged := false
+					for _, item := range tv {
+						s, ok := item.(string)
+						if !ok {
+							continue
+						}
+						clean := strings.TrimPrefix(strings.TrimSpace(s), "#")
+						if clean == oldTag {
+							clean = newTag
+							localChanged = true
+						}
+						if clean != "" && !seen[clean] {
+							seen[clean] = true
+							out = append(out, clean)
+						}
+					}
+					if localChanged {
+						props[key] = out
+						fmChanged = true
+					}
+				case []string:
+					var out []string
+					seen := map[string]bool{}
+					localChanged := false
+					for _, s := range tv {
+						clean := strings.TrimPrefix(strings.TrimSpace(s), "#")
+						if clean == oldTag {
+							clean = newTag
+							localChanged = true
+						}
+						if clean != "" && !seen[clean] {
+							seen[clean] = true
+							out = append(out, clean)
+						}
+					}
+					if localChanged {
+						props[key] = out
+						fmChanged = true
+					}
+				}
+			}
+		}
+
+		bodyChanged := false
+		lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+		inFence := false
+		for i, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), "```") {
+				inFence = !inFence
+				continue
+			}
+			if inFence {
+				continue
+			}
+			replaced := tagTokenRe.ReplaceAllString(line, "${1}#"+newTag)
+			if replaced != line {
+				lines[i] = replaced
+				bodyChanged = true
+			}
+		}
+		if !fmChanged && !bodyChanged {
+			return nil
+		}
+		newBody := body
+		if bodyChanged {
+			newBody = strings.Join(lines, "\n")
+		}
+		rendered, rErr := RenderNote(props, newBody)
+		if rErr != nil {
+			return nil
+		}
+		if os.WriteFile(absPath, []byte(rendered), 0o644) == nil {
+			updated = append(updated, relSlash)
+		}
+		return nil
+	})
+	if err != nil {
+		return RenameTagResult{}, err
+	}
+	sort.Strings(updated)
+	return RenameTagResult{
+		OldTag:       oldTag,
+		NewTag:       newTag,
+		UpdatedNotes: updated,
+		Count:        len(updated),
+	}, nil
+}
+
+type BatchUpdatePropertiesParams struct {
+	Paths  []string       `json:"paths"`
+	Set    map[string]any `json:"set,omitempty"`
+	Remove []string       `json:"remove,omitempty"`
+}
+
+type BatchUpdatePropertiesItem struct {
+	Path        string         `json:"path"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty"`
+	Error       string         `json:"error,omitempty"`
+}
+
+// BatchUpdateProperties updates YAML frontmatter across up to 50 notes in one call.
+func (v *Vault) BatchUpdateProperties(p BatchUpdatePropertiesParams) ([]BatchUpdatePropertiesItem, error) {
+	if len(p.Paths) == 0 {
+		return nil, errors.New("paths is required")
+	}
+	if len(p.Paths) > 50 {
+		return nil, errors.New("paths exceeds maximum of 50")
+	}
+	out := make([]BatchUpdatePropertiesItem, 0, len(p.Paths))
+	for _, rawPath := range p.Paths {
+		props, err := v.UpdateProperties(UpdatePropertiesParams{
+			Path:   rawPath,
+			Set:    p.Set,
+			Remove: p.Remove,
+		})
+		if err != nil {
+			out = append(out, BatchUpdatePropertiesItem{Path: rawPath, Error: err.Error()})
+			continue
+		}
+		out = append(out, BatchUpdatePropertiesItem{Path: rawPath, Frontmatter: props})
+	}
+	return out, nil
 }
 
 /* ------------------------------------------------------------------------- *

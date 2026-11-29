@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"obsidian-mcp/internal/vault"
+	"github.com/the-leumas/obsidian-mcp/internal/vault"
 )
 
 func TestMCPStdioHandshakeAndTools(t *testing.T) {
@@ -34,6 +34,24 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
 	}
 
+	var initResp struct {
+		Result struct {
+			ServerInfo struct {
+				Name  string `json:"name"`
+				Icons []struct {
+					Src      string `json:"src"`
+					MimeType string `json:"mimeType"`
+				} `json:"icons"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
+		t.Fatalf("unmarshal initialize: %v", err)
+	}
+	if len(initResp.Result.ServerInfo.Icons) == 0 || !strings.HasPrefix(initResp.Result.ServerInfo.Icons[0].Src, "data:image/svg+xml;base64,") {
+		t.Fatalf("expected SVG data URI icon in serverInfo, got %+v", initResp.Result.ServerInfo.Icons)
+	}
+
 	var listResp struct {
 		Result struct {
 			Tools []ToolDef `json:"tools"`
@@ -42,8 +60,8 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 14 {
-		t.Fatalf("expected 14 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 22 {
+		t.Fatalf("expected 22 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	readOnlyCount := 0
@@ -52,8 +70,8 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 			readOnlyCount++
 		}
 	}
-	if readOnlyCount != 7 {
-		t.Fatalf("expected 7 readOnlyHint=true tools, got %d", readOnlyCount)
+	if readOnlyCount != 13 {
+		t.Fatalf("expected 13 readOnlyHint=true tools, got %d", readOnlyCount)
 	}
 
 	var readResp struct {
