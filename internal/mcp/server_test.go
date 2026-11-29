@@ -131,3 +131,32 @@ func TestMultiVaultRoutingAndListVaults(t *testing.T) {
 		t.Fatalf("expected error for unknown vault: %s", lines[4])
 	}
 }
+
+func TestZeroVaultStartupStillConnects(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewMultiServer(nil, &out)
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_vaults","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_notes","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	if err := srv.Serve(strings.NewReader(input)); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"protocolVersion"`) {
+		t.Fatalf("expected valid initialize response: %s", lines[0])
+	}
+	if !strings.Contains(lines[2], `\"count\": 0`) || !strings.Contains(lines[2], `\"vaults\": []`) {
+		t.Fatalf("expected empty list_vaults response: %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `"isError":true`) || !strings.Contains(lines[3], "no vaults configured") {
+		t.Fatalf("expected actionable error for list_notes with 0 vaults: %s", lines[3])
+	}
+}

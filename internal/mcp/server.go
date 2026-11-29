@@ -15,7 +15,7 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.2.0"
+	ServerVersion   = "0.2.1"
 	ProtocolVersion = "2024-11-05"
 )
 
@@ -674,7 +674,7 @@ func (s *Server) handle(req rpcRequest) rpcResponse {
 
 func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
 	if len(s.vaults) == 0 {
-		return nil, fmt.Errorf("no vaults configured; pass --vault, OBSIDIAN_VAULT_PATH, OBSIDIAN_VAULT_PATHS, or set OBSIDIAN_DISCOVER=1")
+		return nil, fmt.Errorf("no vaults configured or discovered; pass --vault, --vaults, --default-vault, or --discover-root (or set OBSIDIAN_VAULT_PATH / OBSIDIAN_DEFAULT_VAULT)")
 	}
 	var target struct {
 		Vault string `json:"vault"`

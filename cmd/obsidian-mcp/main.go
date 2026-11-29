@@ -17,31 +17,92 @@ type vaultSpec struct {
 	Path string
 }
 
+type startupConfig struct {
+	Vault            string
+	Vaults           string
+	DefaultVault     string
+	Discover         bool
+	DiscoverExplicit bool
+	DiscoverRoot     string
+	DailyFolder      string
+	DailyFormat      string
+}
+
 func main() {
-	vaultFlag := flag.String("vault", os.Getenv("OBSIDIAN_VAULT_PATH"), "Path to a single Obsidian vault directory (or set OBSIDIAN_VAULT_PATH)")
-	vaultsFlag := flag.String("vaults", os.Getenv("OBSIDIAN_VAULT_PATHS"), "Comma- or path-list-separated vault paths, optionally name=path (or set OBSIDIAN_VAULT_PATHS)")
-	discoverFlag := flag.Bool("discover", envBool("OBSIDIAN_DISCOVER"), "Auto-discover all folders containing .obsidian under --discover-root (or set OBSIDIAN_DISCOVER=1)")
+	vaultFlag := flag.String("vault", os.Getenv("OBSIDIAN_VAULT_PATH"), "Optional path to a single Obsidian vault directory (or set OBSIDIAN_VAULT_PATH)")
+	vaultsFlag := flag.String("vaults", os.Getenv("OBSIDIAN_VAULT_PATHS"), "Optional comma- or path-list-separated vault paths, optionally name=path (or set OBSIDIAN_VAULT_PATHS)")
+	defaultVaultFlag := flag.String("default-vault", os.Getenv("OBSIDIAN_DEFAULT_VAULT"), "Optional default vault name or path (or set OBSIDIAN_DEFAULT_VAULT)")
+	discoverFlag := flag.Bool("discover", envBool("OBSIDIAN_DISCOVER"), "Auto-discover folders containing .obsidian under --discover-root (defaults to true when no vault is configured; set --discover=false or OBSIDIAN_DISCOVER=0 to disable)")
 	discoverRoot := flag.String("discover-root", os.Getenv("OBSIDIAN_DISCOVER_ROOT"), "Root directory for vault auto-discovery (defaults to user home directory)")
 	dailyFolder := flag.String("daily-folder", os.Getenv("OBSIDIAN_DAILY_FOLDER"), "Optional vault-relative folder for daily notes (e.g. Daily)")
 	dailyFormat := flag.String("daily-format", os.Getenv("OBSIDIAN_DAILY_FORMAT"), "Optional Go date format for daily note filenames (default 2006-01-02)")
 	flag.Parse()
 
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	vFlag := strings.TrimSpace(*vaultFlag)
+	if vFlag == "" && strings.TrimSpace(*vaultsFlag) == "" && !setFlags["discover"] && flag.NArg() > 0 {
+		vFlag = strings.TrimSpace(flag.Arg(0))
+	}
+
+	cfg := startupConfig{
+		Vault:            vFlag,
+		Vaults:           strings.TrimSpace(*vaultsFlag),
+		DefaultVault:     strings.TrimSpace(*defaultVaultFlag),
+		Discover:         *discoverFlag,
+		DiscoverExplicit: setFlags["discover"] || strings.TrimSpace(os.Getenv("OBSIDIAN_DISCOVER")) != "",
+		DiscoverRoot:     strings.TrimSpace(*discoverRoot),
+		DailyFolder:      strings.TrimSpace(*dailyFolder),
+		DailyFormat:      strings.TrimSpace(*dailyFormat),
+	}
+
+	entries, warnings := resolveStartupVaults(cfg)
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "obsidian-mcp: warning: %s\n", w)
+	}
+
+	srv := mcp.NewMultiServer(entries, os.Stdout)
+	if err := srv.Serve(os.Stdin); err != nil {
+		fmt.Fprintf(os.Stderr, "obsidian-mcp: serve error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func resolveStartupVaults(cfg startupConfig) ([]mcp.VaultEntry, []string) {
 	var specs []vaultSpec
-	if *vaultFlag == "" && *vaultsFlag == "" && !*discoverFlag && flag.NArg() > 0 {
-		*vaultFlag = flag.Arg(0)
+	var warnings []string
+
+	if cfg.Vault != "" {
+		specs = append(specs, parseVaultSpec(cfg.Vault))
 	}
-	if strings.TrimSpace(*vaultFlag) != "" {
-		specs = append(specs, parseVaultSpec(*vaultFlag))
+	if cfg.Vaults != "" {
+		specs = append(specs, parseVaultList(cfg.Vaults)...)
 	}
-	if strings.TrimSpace(*vaultsFlag) != "" {
-		specs = append(specs, parseVaultList(*vaultsFlag)...)
+
+	// If --default-vault points to an existing directory on disk, include it as a vault spec too.
+	defaultSpec := parseVaultSpec(cfg.DefaultVault)
+	if defaultSpec.Path != "" {
+		if info, err := os.Stat(defaultSpec.Path); err == nil && info.IsDir() {
+			specs = append(specs, defaultSpec)
+		}
 	}
-	if *discoverFlag {
-		root := strings.TrimSpace(*discoverRoot)
+
+	// Auto-discover when explicitly requested OR when no explicit vault paths were given
+	// (unless the user explicitly disabled discovery with --discover=false / OBSIDIAN_DISCOVER=0).
+	shouldDiscover := cfg.Discover
+	if !cfg.DiscoverExplicit && cfg.Vault == "" && cfg.Vaults == "" {
+		shouldDiscover = true
+	}
+
+	if shouldDiscover {
+		root := cfg.DiscoverRoot
 		if root == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "obsidian-mcp: cannot determine home directory for discovery: %v\n", err)
+				warnings = append(warnings, fmt.Sprintf("cannot determine home directory for discovery: %v", err))
 			} else {
 				root = home
 			}
@@ -53,26 +114,13 @@ func main() {
 		}
 	}
 
-	if len(specs) == 0 && !*discoverFlag {
-		fmt.Fprintln(os.Stderr, "obsidian-mcp: --vault, --vaults, or --discover (OBSIDIAN_VAULT_PATH / OBSIDIAN_VAULT_PATHS / OBSIDIAN_DISCOVER=1) is required")
-		os.Exit(2)
-	}
-
 	opts := vault.Options{
-		DailyFolder: *dailyFolder,
-		DailyFormat: *dailyFormat,
+		DailyFolder: cfg.DailyFolder,
+		DailyFormat: cfg.DailyFormat,
 	}
-	entries, err := registerVaults(specs, opts)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "obsidian-mcp: %v\n", err)
-		os.Exit(1)
-	}
-
-	srv := mcp.NewMultiServer(entries, os.Stdout)
-	if err := srv.Serve(os.Stdin); err != nil {
-		fmt.Fprintf(os.Stderr, "obsidian-mcp: serve error: %v\n", err)
-		os.Exit(1)
-	}
+	entries, regWarnings := registerVaults(specs, opts, cfg.DefaultVault)
+	warnings = append(warnings, regWarnings...)
+	return entries, warnings
 }
 
 func envBool(key string) bool {
@@ -154,10 +202,11 @@ func discoverVaults(root string, maxDepth int) []string {
 	return found
 }
 
-func registerVaults(specs []vaultSpec, opts vault.Options) ([]mcp.VaultEntry, error) {
+func registerVaults(specs []vaultSpec, opts vault.Options, defaultTarget string) ([]mcp.VaultEntry, []string) {
 	seenPaths := make(map[string]bool)
 	usedNames := make(map[string]int)
 	var entries []mcp.VaultEntry
+	var warnings []string
 
 	for _, spec := range specs {
 		if strings.TrimSpace(spec.Path) == "" {
@@ -165,7 +214,8 @@ func registerVaults(specs []vaultSpec, opts vault.Options) ([]mcp.VaultEntry, er
 		}
 		v, err := vault.New(spec.Path, opts)
 		if err != nil {
-			return nil, fmt.Errorf("vault %q: %w", spec.Path, err)
+			warnings = append(warnings, fmt.Sprintf("skipping vault %q: %v", spec.Path, err))
+			continue
 		}
 		realRoot := v.Guard().Root()
 		if seenPaths[realRoot] {
@@ -190,9 +240,45 @@ func registerVaults(specs []vaultSpec, opts vault.Options) ([]mcp.VaultEntry, er
 		entries = append(entries, mcp.VaultEntry{
 			Name:    finalName,
 			Path:    realRoot,
-			Default: len(entries) == 0,
+			Default: false,
 			Vault:   v,
 		})
 	}
-	return entries, nil
+
+	if len(entries) == 0 {
+		return entries, warnings
+	}
+
+	if target := strings.TrimSpace(defaultTarget); target != "" {
+		spec := parseVaultSpec(target)
+		targetReal := ""
+		if spec.Path != "" {
+			if abs, err := filepath.Abs(spec.Path); err == nil {
+				if real, err := filepath.EvalSymlinks(abs); err == nil {
+					targetReal = real
+				} else {
+					targetReal = abs
+				}
+			}
+		}
+		matched := false
+		for i := range entries {
+			if (spec.Name != "" && strings.EqualFold(entries[i].Name, spec.Name)) ||
+				strings.EqualFold(entries[i].Name, target) ||
+				(targetReal != "" && entries[i].Path == targetReal) ||
+				entries[i].Path == target {
+				entries[i].Default = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			warnings = append(warnings, fmt.Sprintf("default vault %q not found; falling back to %q", target, entries[0].Name))
+			entries[0].Default = true
+		}
+	} else {
+		entries[0].Default = true
+	}
+
+	return entries, warnings
 }
