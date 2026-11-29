@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Run tests
+        run: go test -v ./...
+
+      - name: Compile multi-platform binaries
+        run: |
+          mkdir -p dist
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          
+          PLATFORMS=(
+            "linux/amd64/obsidian-mcp-linux-amd64"
+            "linux/arm64/obsidian-mcp-linux-arm64"
+            "darwin/amd64/obsidian-mcp-darwin-amd64"
+            "darwin/arm64/obsidian-mcp-darwin-arm64"
+            "windows/amd64/obsidian-mcp-windows-amd64.exe"
+          )
+          
+          for target in "${PLATFORMS[@]}"; do
+            IFS="/" read -r OS ARCH BIN <<< "$target"
+            echo "==> Building for ${OS}/${ARCH} -> dist/${BIN}..."
+            CGO_ENABLED=0 GOOS=$OS GOARCH=$ARCH go build -trimpath -ldflags="-s -w -X main.version=${TAG_NAME}" -o "dist/${BIN}" ./cmd/obsidian-mcp
+            
+            # Create archive
+            if [ "$OS" = "windows" ]; then
+              (cd dist && zip "${BIN%.exe}.zip" "$BIN")
+            else
+              (cd dist && tar -czvf "${BIN}.tar.gz" "$BIN")
+            fi
+          done
+
+          # Generate sha256 checksums
+          cd dist
+          sha256sum * > checksums.txt
+          cat checksums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+          draft: false
+          prerelease: false
+          generate_release_notes: true
