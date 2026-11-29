@@ -1,0 +1,519 @@
+package mcp
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sync"
+
+	"obsidian-mcp/internal/vault"
+)
+
+const (
+	ServerName      = "obsidian-mcp"
+	ServerVersion   = "0.1.0"
+	ProtocolVersion = "2024-11-05"
+)
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type ToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    bool   `json:"readOnlyHint"`
+	DestructiveHint bool   `json:"destructiveHint"`
+	IdempotentHint  bool   `json:"idempotentHint"`
+	OpenWorldHint   bool   `json:"openWorldHint"`
+}
+
+type ToolDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
+	Annotations ToolAnnotations `json:"annotations"`
+}
+
+// Server serves the Obsidian vault over MCP stdio JSON-RPC 2.0.
+type Server struct {
+	v   *vault.Vault
+	out io.Writer
+	mu  sync.Mutex
+}
+
+func NewServer(v *vault.Vault, out io.Writer) *Server {
+	return &Server{v: v, out: out}
+}
+
+// Tools returns all MCP tool definitions with JSON Schemas and annotations.
+func Tools() []ToolDef {
+	return []ToolDef{
+		{
+			Name:        "search_vault",
+			Description: "Search Markdown notes across the Obsidian vault by substring or regex, optionally filtered by folder or tag. Returns path, line number, and snippet.",
+			Annotations: ToolAnnotations{
+				Title:           "Search vault",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":          map[string]any{"type": "string", "description": "Text or regex pattern to search for."},
+					"folder":         map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the search."},
+					"tag":            map[string]any{"type": "string", "description": "Optional tag filter (with or without leading #)."},
+					"regex":          map[string]any{"type": "boolean", "description": "Treat query as a regular expression (default false)."},
+					"case_sensitive": map[string]any{"type": "boolean", "description": "Match case sensitively (default false)."},
+					"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum matching lines to return (default 50)."},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "read_note",
+			Description: "Read a note from the Obsidian vault along with parsed YAML frontmatter, tags, outgoing wikilinks, and optional incoming backlinks.",
+			Annotations: ToolAnnotations{
+				Title:           "Read note",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":              map[string]any{"type": "string", "description": "Vault-relative path to the note (e.g. 'Projects/Paragon.md' or 'Projects/Paragon')."},
+					"include_backlinks": map[string]any{"type": "boolean", "description": "Include incoming backlinks from other notes (default true)."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "list_notes",
+			Description: "List Markdown notes in the vault or a subfolder, optionally filtered by tag and sorted by modification time or name.",
+			Annotations: ToolAnnotations{
+				Title:           "List notes",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder":  map[string]any{"type": "string", "description": "Optional vault-relative folder to list."},
+					"tag":     map[string]any{"type": "string", "description": "Optional tag filter."},
+					"sort_by": map[string]any{"type": "string", "enum": []string{"modified", "name"}, "description": "Sort order (default 'modified')."},
+					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum notes to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "query_tasks",
+			Description: "Find Markdown checkbox tasks across the vault with exact path and 1-based line numbers for toggling.",
+			Annotations: ToolAnnotations{
+				Title:           "Query tasks",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{"type": "string", "enum": []string{"todo", "done", "all"}, "description": "Filter by task status (default 'todo')."},
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder."},
+					"tag":    map[string]any{"type": "string", "description": "Optional note tag filter."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum tasks to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "graph_neighbors",
+			Description: "Return 1-hop knowledge graph neighbors for a note: resolved outgoing wikilinks, incoming backlinks, and unresolved links.",
+			Annotations: ToolAnnotations{
+				Title:           "Graph neighbors",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "create_note",
+			Description: "Create a new Markdown note in the vault with optional YAML frontmatter. Refuses to overwrite existing notes unless overwrite=true.",
+			Annotations: ToolAnnotations{
+				Title:           "Create note",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":        map[string]any{"type": "string", "description": "Vault-relative path for the new note."},
+					"content":     map[string]any{"type": "string", "description": "Markdown body content."},
+					"frontmatter": map[string]any{"type": "object", "description": "Optional YAML frontmatter key/value map."},
+					"overwrite":   map[string]any{"type": "boolean", "description": "Allow replacing an existing note (default false)."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "patch_note",
+			Description: "Apply targeted edits to an existing note without rewriting the entire file: append, prepend, append under a heading, replace a heading section, or replace exact text.",
+			Annotations: ToolAnnotations{
+				Title:           "Patch note",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":        map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"mode":        map[string]any{"type": "string", "enum": []string{"append", "prepend", "append_heading", "replace_heading", "replace_text"}, "description": "Patch strategy."},
+					"content":     map[string]any{"type": "string", "description": "Text to insert or replace with."},
+					"heading":     map[string]any{"type": "string", "description": "Target heading text (required for append_heading and replace_heading)."},
+					"old_text":    map[string]any{"type": "string", "description": "Exact existing text to replace (required for replace_text)."},
+					"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences in replace_text mode (default false)."},
+				},
+				"required": []string{"path", "mode", "content"},
+			},
+		},
+		{
+			Name:        "update_properties",
+			Description: "Merge or remove YAML frontmatter properties on a note without modifying its Markdown body.",
+			Annotations: ToolAnnotations{
+				Title:           "Update note properties",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":   map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"set":    map[string]any{"type": "object", "description": "Frontmatter keys and values to set or overwrite."},
+					"remove": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Frontmatter keys to delete."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "toggle_task",
+			Description: "Toggle or explicitly set a Markdown checkbox task at a specific 1-based line number.",
+			Annotations: ToolAnnotations{
+				Title:           "Toggle task",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":    map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"line":    map[string]any{"type": "integer", "minimum": 1, "description": "1-based line number of the task."},
+					"checked": map[string]any{"type": "boolean", "description": "Optional explicit target state; omit to toggle."},
+				},
+				"required": []string{"path", "line"},
+			},
+		},
+		{
+			Name:        "daily_append",
+			Description: "Append text or a task to today's (or a specified date's) daily note, creating the note or heading if needed.",
+			Annotations: ToolAnnotations{
+				Title:           "Append to daily note",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"content": map[string]any{"type": "string", "description": "Markdown line or block to append."},
+					"date":    map[string]any{"type": "string", "description": "Optional date in YYYY-MM-DD format (defaults to today)."},
+					"heading": map[string]any{"type": "string", "description": "Optional heading under which to append."},
+				},
+				"required": []string{"content"},
+			},
+		},
+		{
+			Name:        "move_note",
+			Description: "Move or rename a note inside the vault and optionally rewrite incoming [[wikilinks]] across all other notes.",
+			Annotations: ToolAnnotations{
+				Title:           "Move note",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"from":         map[string]any{"type": "string", "description": "Current vault-relative path of the note."},
+					"to":           map[string]any{"type": "string", "description": "New vault-relative path of the note."},
+					"update_links": map[string]any{"type": "boolean", "description": "Rewrite incoming [[wikilinks]] across the vault (default true)."},
+				},
+				"required": []string{"from", "to"},
+			},
+		},
+		{
+			Name:        "trash_note",
+			Description: "Soft-delete a note by moving it into the vault's .trash/ folder (never permanently deletes).",
+			Annotations: ToolAnnotations{
+				Title:           "Trash note",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string", "description": "Vault-relative path of the note to move to .trash/."},
+				},
+				"required": []string{"path"},
+			},
+		},
+	}
+}
+
+// Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes
+// responses to out until EOF.
+func (s *Server) Serve(in io.Reader) error {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req rpcRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			s.writeResp(rpcResponse{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: "parse error"},
+			})
+			continue
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			// Notification (no response expected).
+			continue
+		}
+		resp := s.handle(req)
+		s.writeResp(resp)
+	}
+	return sc.Err()
+}
+
+func (s *Server) handle(req rpcRequest) rpcResponse {
+	switch req.Method {
+	case "initialize":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": ProtocolVersion,
+				"capabilities": map[string]any{
+					"tools": map[string]any{"listChanged": false},
+				},
+				"serverInfo": map[string]any{
+					"name":    ServerName,
+					"version": ServerVersion,
+				},
+			},
+		}
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+	case "tools/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"tools": Tools()},
+		}
+	case "tools/call":
+		var p struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params"},
+			}
+		}
+		res, isErr := s.callTool(p.Name, p.Arguments)
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"content": []map[string]any{{"type": "text", "text": res}},
+				"isError": isErr,
+			},
+		}
+	default:
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
+		}
+	}
+}
+
+func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
+	if len(rawArgs) == 0 {
+		rawArgs = json.RawMessage(`{}`)
+	}
+	encode := func(v any, err error) (string, bool) {
+		if err != nil {
+			return err.Error(), true
+		}
+		b, mErr := json.MarshalIndent(v, "", "  ")
+		if mErr != nil {
+			return mErr.Error(), true
+		}
+		return string(b), false
+	}
+
+	switch name {
+	case "search_vault":
+		var args vault.SearchParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.SearchVault(args))
+	case "read_note":
+		var args struct {
+			Path             string `json:"path"`
+			IncludeBacklinks *bool  `json:"include_backlinks"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		inc := true
+		if args.IncludeBacklinks != nil {
+			inc = *args.IncludeBacklinks
+		}
+		return encode(s.v.ReadNote(args.Path, inc))
+	case "list_notes":
+		var args vault.ListNotesParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.ListNotes(args))
+	case "query_tasks":
+		var args vault.QueryTasksParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.QueryTasks(args))
+	case "graph_neighbors":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.GraphNeighbors(args.Path))
+	case "create_note":
+		var args vault.CreateNoteParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		p, err := s.v.CreateNote(args)
+		return encode(map[string]any{"created": p}, err)
+	case "patch_note":
+		var args vault.PatchNoteParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		p, err := s.v.PatchNote(args)
+		return encode(map[string]any{"patched": p}, err)
+	case "update_properties":
+		var args vault.UpdatePropertiesParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		props, err := s.v.UpdateProperties(args)
+		return encode(map[string]any{"path": args.Path, "frontmatter": props}, err)
+	case "toggle_task":
+		var args vault.ToggleTaskParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.ToggleTask(args))
+	case "daily_append":
+		var args vault.DailyAppendParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		p, err := s.v.DailyAppend(args)
+		return encode(map[string]any{"path": p}, err)
+	case "move_note":
+		var args struct {
+			From        string `json:"from"`
+			To          string `json:"to"`
+			UpdateLinks *bool  `json:"update_links"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		upd := true
+		if args.UpdateLinks != nil {
+			upd = *args.UpdateLinks
+		}
+		return encode(s.v.MoveNote(args.From, args.To, upd))
+	case "trash_note":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(s.v.TrashNote(args.Path))
+	default:
+		return fmt.Sprintf("unknown tool: %s", name), true
+	}
+}
+
+func (s *Server) writeResp(resp rpcResponse) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.out.Write(append(b, '\n'))
+}
