@@ -15,7 +15,7 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.2.1"
+	ServerVersion   = "0.3.0"
 	ProtocolVersion = "2024-11-05"
 )
 
