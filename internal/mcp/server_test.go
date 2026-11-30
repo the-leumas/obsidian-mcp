@@ -160,3 +160,100 @@ func TestZeroVaultStartupStillConnects(t *testing.T) {
 		t.Fatalf("expected actionable error for list_notes with 0 vaults: %s", lines[3])
 	}
 }
+
+// Two vaults can share a label. Names are labels, so both keep their name, and
+// targeting by path is unambiguous; targeting by the shared label must error
+// rather than silently pick one.
+func TestAmbiguousVaultNameErrorsInsteadOfGuessing(t *testing.T) {
+	inner := t.TempDir()
+	outer := t.TempDir()
+	v1, err := vault.New(inner, vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := vault.New(outer, vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v1.CreateNote(vault.CreateNoteParams{Path: "OnlyInner", Content: "from inner"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	srv := NewMultiServer([]VaultEntry{
+		{Name: "Soul_Conduit", Path: v1.Guard().Root(), Default: true, Vault: v1},
+		{Name: "Soul_Conduit", Path: v2.Guard().Root(), Vault: v2},
+	}, &out)
+
+	innerPath := v1.Guard().Root()
+	outerPath := v2.Guard().Root()
+
+	input := strings.Join([]string{
+		// 1. list_vaults surfaces the ambiguity.
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_vaults","arguments":{}}}`,
+		// 2. The ambiguous label is refused, not guessed.
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_note","arguments":{"vault":"Soul_Conduit","path":"OnlyInner"}}}`,
+		// 3. Targeting by full path still works.
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_note","arguments":{"vault":"` + innerPath + `","path":"OnlyInner"}}}`,
+		// 4. Case-insensitive label match is still unambiguous when unique.
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_note","arguments":{"vault":"soul_conduit","path":"OnlyInner"}}}`,
+	}, "\n") + "\n"
+
+	if err := srv.Serve(strings.NewReader(input)); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+	}
+
+	if !strings.Contains(lines[0], `\"note\"`) || !strings.Contains(lines[0], "Soul_Conduit") {
+		t.Fatalf("expected list_vaults to flag the shared name: %s", lines[0])
+	}
+	if !strings.Contains(lines[0], outerPath) {
+		t.Fatalf("expected list_vaults to list both paths: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"isError":true`) || !strings.Contains(lines[1], "ambiguous") {
+		t.Fatalf("expected an ambiguity error, not a silent pick: %s", lines[1])
+	}
+	if strings.Contains(lines[1], "from inner") {
+		t.Fatalf("ambiguous name must not resolve to any vault: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], "from inner") {
+		t.Fatalf("path targeting should work despite the shared name: %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `"isError":true`) || !strings.Contains(lines[3], "ambiguous") {
+		t.Fatalf("case-insensitive ambiguity must also error: %s", lines[3])
+	}
+}
+
+// No note when every vault has its own label, so the field is not noise.
+func TestNoAmbiguityNoteWhenNamesAreUnique(t *testing.T) {
+	v1, err := vault.New(t.TempDir(), vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := vault.New(t.TempDir(), vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	srv := NewMultiServer([]VaultEntry{
+		{Name: "writing", Path: v1.Guard().Root(), Default: true, Vault: v1},
+		{Name: "Soul_Conduit", Path: v2.Guard().Root(), Vault: v2},
+	}, &out)
+
+	if err := srv.Serve(strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_vaults","arguments":{}}}` + "\n",
+	)); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	line := strings.TrimSpace(out.String())
+	if strings.Contains(line, `\"note\"`) {
+		t.Fatalf("note must be absent when names are unique: %s", line)
+	}
+	// Unique labels still resolve case-insensitively by name.
+	if _, err := srv.resolveVault([]byte(`{"vault":"soul_conduit"}`)); err != nil {
+		t.Fatalf("unique name should resolve case-insensitively: %v", err)
+	}
+}

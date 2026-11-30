@@ -12,6 +12,10 @@ import (
 	"github.com/the-leumas/obsidian-mcp/internal/vault"
 )
 
+// Overridden at build time by release.yml's
+// -ldflags="-X main.version=${TAG_NAME}". Unset builds report "dev".
+var version = "dev"
+
 type vaultSpec struct {
 	Name string
 	Path string
@@ -36,7 +40,13 @@ func main() {
 	discoverRoot := flag.String("discover-root", os.Getenv("OBSIDIAN_DISCOVER_ROOT"), "Root directory for vault auto-discovery (defaults to user home directory)")
 	dailyFolder := flag.String("daily-folder", os.Getenv("OBSIDIAN_DAILY_FOLDER"), "Optional vault-relative folder for daily notes (e.g. Daily)")
 	dailyFormat := flag.String("daily-format", os.Getenv("OBSIDIAN_DAILY_FORMAT"), "Optional Go date format for daily note filenames (default 2006-01-02)")
+	showVersion := flag.Bool("version", false, "Print the server version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	setFlags := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) {
@@ -204,7 +214,6 @@ func discoverVaults(root string, maxDepth int) []string {
 
 func registerVaults(specs []vaultSpec, opts vault.Options, defaultTarget string) ([]mcp.VaultEntry, []string) {
 	seenPaths := make(map[string]bool)
-	usedNames := make(map[string]int)
 	var entries []mcp.VaultEntry
 	var warnings []string
 
@@ -230,15 +239,12 @@ func registerVaults(specs []vaultSpec, opts vault.Options, defaultTarget string)
 		if baseName == "" || baseName == "." || baseName == "/" {
 			baseName = "vault"
 		}
-		lower := strings.ToLower(baseName)
-		usedNames[lower]++
-		finalName := baseName
-		if usedNames[lower] > 1 {
-			finalName = fmt.Sprintf("%s-%d", baseName, usedNames[lower])
-		}
-
+		// Names are labels, not keys: two vaults may share one, and callers
+		// target by path (see resolveVault). Deduplicating here would hand out
+		// an unguessable name like "Soul_Conduit-2" to paper over an ambiguity
+		// that the resolver is better placed to report.
 		entries = append(entries, mcp.VaultEntry{
-			Name:    finalName,
+			Name:    baseName,
 			Path:    realRoot,
 			Default: false,
 			Vault:   v,

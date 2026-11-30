@@ -15,7 +15,7 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.3.0"
+	ServerVersion   = "0.3.1"
 	ProtocolVersion = "2024-11-05"
 )
 
@@ -675,16 +675,61 @@ func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
 		}
 		return s.vaults[0].Vault, nil
 	}
+	// An exact path is the unambiguous key: names are labels, and two vaults can
+	// share one. It always wins, so a caller that knows where it is going never
+	// has to disambiguate.
 	for _, entry := range s.vaults {
-		if strings.EqualFold(entry.Name, q) || entry.Path == q {
+		if entry.Path == q {
 			return entry.Vault, nil
 		}
 	}
+
+	// Otherwise resolve the label. More than one match is an error, never a
+	// guess: first-match-wins would write to whichever vault happened to
+	// register first, which for two same-named vaults is arbitrary.
+	var matches []VaultEntry
+	for _, entry := range s.vaults {
+		if strings.EqualFold(entry.Name, q) {
+			matches = append(matches, entry)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0].Vault, nil
+	}
+	if len(matches) > 1 {
+		qualified := make([]string, len(matches))
+		for i, entry := range matches {
+			qualified[i] = fmt.Sprintf("%s (%s)", entry.Name, entry.Path)
+		}
+		return nil, fmt.Errorf(
+			"vault name %q is ambiguous: %d vaults share it (%s); target one by its full path, or ask the user which vault they mean",
+			q, len(matches), strings.Join(qualified, ", "),
+		)
+	}
+
 	names := make([]string, len(s.vaults))
 	for i, entry := range s.vaults {
 		names[i] = entry.Name
 	}
 	return nil, fmt.Errorf("unknown vault %q (available: %s)", q, strings.Join(names, ", "))
+}
+
+// ambiguousNameNote reports the first label shared by more than one vault. It
+// is computed from the live vault list so it can never drift out of sync.
+func ambiguousNameNote(vaults []VaultEntry) (string, bool) {
+	counts := make(map[string]int, len(vaults))
+	for _, entry := range vaults {
+		counts[strings.ToLower(entry.Name)]++
+	}
+	for _, entry := range vaults {
+		if n := counts[strings.ToLower(entry.Name)]; n > 1 {
+			return fmt.Sprintf(
+				"%d vaults are both named %s; names are ambiguous, so target one by its full path or ask the user which vault they mean",
+				n, entry.Name,
+			), true
+		}
+	}
+	return "", false
 }
 
 func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
@@ -710,11 +755,17 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 				break
 			}
 		}
-		return encode(map[string]any{
+		result := map[string]any{
 			"default_vault": defaultName,
 			"count":         len(s.vaults),
 			"vaults":        s.vaults,
-		}, nil)
+		}
+		// Present only when two vaults share a label: the name alone cannot say
+		// which one was meant, so the caller is told to use the path or ask.
+		if note, ok := ambiguousNameNote(s.vaults); ok {
+			result["note"] = note
+		}
+		return encode(result, nil)
 	}
 
 	v, vErr := s.resolveVault(rawArgs)
