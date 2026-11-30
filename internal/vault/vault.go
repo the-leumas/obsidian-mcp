@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -50,9 +51,10 @@ func (v *Vault) Guard() *Guard { return v.guard }
  * ------------------------------------------------------------------------- */
 
 type SearchMatch struct {
-	Path    string `json:"path"`
-	Line    int    `json:"line"`
-	Snippet string `json:"snippet"`
+	Path        string `json:"path"`
+	Line        int    `json:"line"`
+	Snippet     string `json:"snippet"`
+	ContentHash string `json:"content_hash,omitempty"`
 }
 
 type SearchParams struct {
@@ -92,12 +94,20 @@ func (v *Vault) SearchVault(p SearchParams) ([]SearchMatch, error) {
 	}
 
 	wantTag := strings.TrimPrefix(strings.TrimSpace(p.Tag), "#")
-	results := []SearchMatch{}
+
+	// Collect every match, then rank the files before applying the limit.
+	// Ranking last means the limit keeps the relevant files rather than the
+	// alphabetically first ones: a walk-order limit silently drops the best hit
+	// in a late folder and returns a confident wrong answer.
+	type fileMatches struct {
+		path  string
+		hash  string
+		hits  []SearchMatch
+		score float64
+	}
+	var files []fileMatches
 
 	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
-		if len(results) >= p.Limit {
-			return fs.SkipAll
-		}
 		rawBytes, rErr := os.ReadFile(absPath)
 		if rErr != nil {
 			return nil
@@ -110,6 +120,8 @@ func (v *Vault) SearchVault(p SearchParams) ([]SearchMatch, error) {
 			}
 		}
 		lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+		hits := []SearchMatch{}
+		headingHits := 0
 		for i, line := range lines {
 			matched := false
 			if re != nil {
@@ -119,43 +131,122 @@ func (v *Vault) SearchVault(p SearchParams) ([]SearchMatch, error) {
 			} else {
 				matched = strings.Contains(strings.ToLower(line), needle)
 			}
-			if matched {
-				results = append(results, SearchMatch{
-					Path:    relSlash,
-					Line:    i + 1,
-					Snippet: truncate(strings.TrimSpace(line), 240),
-				})
-				if len(results) >= p.Limit {
-					return fs.SkipAll
-				}
+			if !matched {
+				continue
 			}
+			if headingRe.MatchString(line) {
+				headingHits++
+			}
+			hits = append(hits, SearchMatch{
+				Path:        relSlash,
+				Line:        i + 1,
+				Snippet:     truncate(strings.TrimSpace(line), 240),
+				ContentHash: ContentHash(rawBytes),
+			})
 		}
+		if len(hits) == 0 {
+			return nil
+		}
+		files = append(files, fileMatches{
+			path:  relSlash,
+			hash:  ContentHash(rawBytes),
+			hits:  hits,
+			score: searchScore(relSlash, len(lines), len(hits), headingHits, needle, re),
+		})
 		return nil
 	})
 	if err != nil && !errors.Is(err, fs.SkipAll) {
 		return nil, err
 	}
+
+	sort.SliceStable(files, func(i, j int) bool {
+		if files[i].score != files[j].score {
+			return files[i].score > files[j].score
+		}
+		return files[i].path < files[j].path
+	})
+
+	results := make([]SearchMatch, 0, p.Limit)
+	for _, f := range files {
+		for _, m := range f.hits {
+			if len(results) >= p.Limit {
+				return results, nil
+			}
+			results = append(results, m)
+		}
+	}
 	return results, nil
 }
 
+// searchScore ranks one matching file. A match in the filename outranks a match
+// in a heading, which outranks a match in prose; density breaks remaining ties
+// so a file saturated with the query outranks one that mentions it once.
+func searchScore(relPath string, lineCount, hitCount, headingHits int, needle string, re *regexp.Regexp) float64 {
+	score := 0.0
+	name := strings.ToLower(relPath)
+	nameHit := false
+	if re != nil {
+		nameHit = re.MatchString(name)
+	} else {
+		nameHit = strings.Contains(name, strings.ToLower(needle))
+	}
+	if nameHit {
+		score += 100
+	} else if headingHits > 0 {
+		score += 50
+	}
+	if lineCount > 0 {
+		score += float64(headingHits)*2 + (float64(hitCount)/float64(lineCount))*10
+	}
+	return score
+}
+
+// DefaultReadBytes and MaxReadBytes bound a single read so one enormous note
+// cannot flood the caller's context. MaxReadBytes matches batch_read_notes.
+const (
+	DefaultReadBytes = 32768
+	MaxReadBytes     = 131072
+)
+
+// NoteResult is a citable reading: line-numbered body, the line range actually
+// returned, and a content hash so a later reader can tell whether the note
+// changed since. An agent that quotes "Notes/X.md lines 40-45" can have that
+// claim checked, which is the difference between an answer and a guess.
 type NoteResult struct {
 	Path          string         `json:"path"`
 	Frontmatter   map[string]any `json:"frontmatter,omitempty"`
 	Tags          []string       `json:"tags"`
 	Body          string         `json:"body"`
+	TotalLines    int            `json:"total_lines"`
+	StartLine     int            `json:"start_line"`
+	EndLine       int            `json:"end_line"`
+	Truncated     bool           `json:"truncated"`
+	ContentHash   string         `json:"content_hash"`
 	OutgoingLinks []string       `json:"outgoing_links"`
 	Backlinks     []string       `json:"backlinks"`
 	SizeBytes     int            `json:"size_bytes"`
 	ModifiedAt    string         `json:"modified_at"`
 }
 
-func (v *Vault) ReadNote(relPath string, includeBacklinks bool) (NoteResult, error) {
-	return v.ReadNoteSection(relPath, "", includeBacklinks)
+// ReadNoteParams selects what part of a note to read. A heading names a
+// section; an explicit line range narrows within it, because a caller naming
+// lines is being more specific than a caller naming a heading.
+type ReadNoteParams struct {
+	Path             string `json:"path"`
+	Heading          string `json:"heading,omitempty"`
+	StartLine        int    `json:"start_line,omitempty"`
+	EndLine          int    `json:"end_line,omitempty"`
+	MaxBytes         int    `json:"max_bytes,omitempty"`
+	IncludeBacklinks *bool  `json:"include_backlinks"`
+	OutlineOnly      bool   `json:"outline_only,omitempty"`
 }
 
-// ReadNoteSection reads a note, or only the specified heading section when heading is non-empty.
-func (v *Vault) ReadNoteSection(relPath, heading string, includeBacklinks bool) (NoteResult, error) {
-	absPath, normRel, err := v.guard.ResolveNote(relPath, true, readExts)
+func (v *Vault) ReadNote(p ReadNoteParams) (NoteResult, error) {
+	return v.readNote(p)
+}
+
+func (v *Vault) readNote(p ReadNoteParams) (NoteResult, error) {
+	absPath, normRel, err := v.guard.ResolveNote(p.Path, true, readExts)
 	if err != nil {
 		return NoteResult{}, err
 	}
@@ -172,17 +263,57 @@ func (v *Vault) ReadNoteSection(relPath, heading string, includeBacklinks bool) 
 	links := ExtractWikiLinks(body)
 	tags := ExtractTags(props, body)
 
-	if want := strings.TrimSpace(strings.TrimLeft(heading, "#")); want != "" {
-		lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
-		startIdx, endIdx, _, ok := findHeadingSection(lines, want)
+	lines := splitLines(body)
+	startIdx, endIdx := 0, len(lines)
+
+	if want := strings.TrimSpace(strings.TrimLeft(p.Heading, "#")); want != "" {
+		s, e, _, ok := findHeadingSection(lines, want)
 		if !ok {
 			return NoteResult{}, fmt.Errorf("heading %q not found", want)
 		}
-		body = strings.TrimRight(strings.Join(lines[startIdx:endIdx], "\n"), "\n") + "\n"
+		startIdx, endIdx = s, e
+	}
+	if p.StartLine > 0 {
+		if p.StartLine-1 > startIdx {
+			startIdx = p.StartLine - 1
+		}
+		if startIdx >= len(lines) {
+			return NoteResult{}, fmt.Errorf("line %d is past the end of %s (%d lines)", p.StartLine, normRel, len(lines))
+		}
+	}
+	if p.EndLine > 0 && p.EndLine < endIdx {
+		endIdx = p.EndLine
+	}
+	if endIdx > len(lines) {
+		endIdx = len(lines)
+	}
+	if startIdx > endIdx {
+		startIdx = endIdx
 	}
 
+	var numbered string
+	var truncated bool
+	var lastLine int
+	if p.OutlineOnly {
+		// An outline keeps each heading's real line number, so the numbers are
+		// the lines a reader would jump to rather than a recount of the outline.
+		headings, numbers := headingEntries(lines, startIdx, endIdx)
+		numbered = numberEntries(headings, numbers)
+		if len(numbers) > 0 {
+			lastLine = numbers[len(numbers)-1]
+		} else {
+			lastLine = startIdx
+		}
+	} else {
+		numbered, truncated, lastLine = numberLines(lines[startIdx:endIdx], startIdx+1, readBudget(p.MaxBytes))
+	}
+
+	inc := true
+	if p.IncludeBacklinks != nil {
+		inc = *p.IncludeBacklinks
+	}
 	backlinks := []string{}
-	if includeBacklinks {
+	if inc {
 		backlinks, _ = v.findBacklinks(normRel)
 	}
 
@@ -190,12 +321,116 @@ func (v *Vault) ReadNoteSection(relPath, heading string, includeBacklinks bool) 
 		Path:          normRel,
 		Frontmatter:   props,
 		Tags:          tags,
-		Body:          body,
+		Body:          numbered,
+		TotalLines:    len(lines),
+		StartLine:     startLineOf(startIdx, endIdx),
+		EndLine:       lastLine,
+		Truncated:     truncated,
+		ContentHash:   ContentHash(rawBytes),
 		OutgoingLinks: links,
 		Backlinks:     backlinks,
 		SizeBytes:     len(rawBytes),
 		ModifiedAt:    info.ModTime().UTC().Format(time.RFC3339),
 	}, nil
+}
+
+func readBudget(requested int) int {
+	if requested <= 0 {
+		return DefaultReadBytes
+	}
+	if requested > MaxReadBytes {
+		return MaxReadBytes
+	}
+	return requested
+}
+
+// splitLines splits a body into lines the way an editor counts them: "a\nb\n"
+// is two lines, not three. Cutting off the trailing empty element keeps
+// total_lines equal to what a reader sees and `wc -l` reports.
+func splitLines(body string) []string {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+// startLineOf keeps the reported range coherent when a selection is empty.
+func startLineOf(startIdx, endIdx int) int {
+	if endIdx > startIdx {
+		return startIdx + 1
+	}
+	return endIdx
+}
+
+// headingEntries collects the headings in a line range that are not inside a
+// fenced code block, paired with the real 1-based line number of each. A
+// "# heading" written inside a fence is sample text, not structure: offering it
+// as an outline entry sends the reader into a code sample.
+func headingEntries(lines []string, from, to int) ([]string, []int) {
+	texts := []string{}
+	numbers := []int{}
+	inFence := false
+	for i := from; i < to && i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(strings.TrimSpace(line), "```") || strings.HasPrefix(strings.TrimSpace(line), "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if headingRe.MatchString(line) {
+			texts = append(texts, line)
+			numbers = append(numbers, i+1)
+		}
+	}
+	return texts, numbers
+}
+
+// numberEntries numbers pre-filtered lines with numbers the caller supplies,
+// so an outline can report its headings at their real positions.
+func numberEntries(texts []string, numbers []int) string {
+	if len(texts) == 0 {
+		return ""
+	}
+	width := 2
+	for _, n := range numbers {
+		if w := len(strconv.Itoa(n)); w > width {
+			width = w
+		}
+	}
+	var b strings.Builder
+	for i, text := range texts {
+		b.WriteString(fmt.Sprintf("%*d | %s\n", width, numbers[i], text))
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// numberLines prefixes each line with its 1-based line number and stops before
+// the byte budget is exceeded. Truncation is line-aligned: it never splits a
+// line, so every number reported is the line's true position in the note.
+// Returns the numbered body, whether it was truncated, and the last line
+// number actually included.
+func numberLines(lines []string, firstLine, maxBytes int) (string, bool, int) {
+	if len(lines) == 0 {
+		return "", false, firstLine - 1
+	}
+	width := len(strconv.Itoa(firstLine + len(lines) - 1))
+	if width < 2 {
+		width = 2
+	}
+	var b strings.Builder
+	last := firstLine - 1
+	for i, line := range lines {
+		entry := fmt.Sprintf("%*d | %s\n", width, firstLine+i, line)
+		if maxBytes > 0 && b.Len()+len(entry) > maxBytes {
+			return strings.TrimSuffix(b.String(), "\n"), true, last
+		}
+		b.WriteString(entry)
+		last = firstLine + i
+	}
+	return strings.TrimSuffix(b.String(), "\n"), false, last
 }
 
 type NoteSummary struct {
@@ -526,61 +761,6 @@ func (v *Vault) GraphNeighbors(relPath string) (GraphNeighborsResult, error) {
 	}, nil
 }
 
-type OutlineHeading struct {
-	Level int    `json:"level"`
-	Text  string `json:"text"`
-	Line  int    `json:"line"`
-}
-
-type NoteOutlineResult struct {
-	Path     string           `json:"path"`
-	Headings []OutlineHeading `json:"headings"`
-}
-
-// GetNoteOutline returns the heading structure and 1-based line numbers for a note.
-func (v *Vault) GetNoteOutline(relPath string) (NoteOutlineResult, error) {
-	absPath, normRel, err := v.guard.ResolveNote(relPath, true, readExts)
-	if err != nil {
-		return NoteOutlineResult{}, err
-	}
-	rawBytes, err := os.ReadFile(absPath)
-	if err != nil {
-		return NoteOutlineResult{}, err
-	}
-	raw := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
-	_, body, hasFM := SplitFrontmatter(raw)
-	lineOffset := 0
-	if hasFM {
-		prefix := raw[:len(raw)-len(body)]
-		lineOffset = strings.Count(prefix, "\n")
-	}
-
-	headings := []OutlineHeading{}
-	inFence := false
-	for i, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inFence = !inFence
-			continue
-		}
-		if inFence {
-			continue
-		}
-		if m := headingRe.FindStringSubmatch(line); len(m) == 3 {
-			headings = append(headings, OutlineHeading{
-				Level: len(m[1]),
-				Text:  strings.TrimSpace(m[2]),
-				Line:  lineOffset + i + 1,
-			})
-		}
-	}
-
-	return NoteOutlineResult{
-		Path:     normRel,
-		Headings: headings,
-	}, nil
-}
-
 type BatchReadParams struct {
 	Paths            []string `json:"paths"`
 	IncludeBacklinks bool     `json:"include_backlinks,omitempty"`
@@ -602,70 +782,107 @@ func (v *Vault) BatchReadNotes(p BatchReadParams) ([]BatchReadItem, error) {
 	if len(p.Paths) > 20 {
 		return nil, errors.New("paths exceeds maximum of 20")
 	}
-	maxBytes := p.MaxBytesPerNote
-	if maxBytes <= 0 || maxBytes > 131072 {
-		maxBytes = 32768
-	}
+	inc := p.IncludeBacklinks
+	maxBytes := readBudget(p.MaxBytesPerNote)
 	out := make([]BatchReadItem, 0, len(p.Paths))
 	for _, rawPath := range p.Paths {
-		note, err := v.ReadNoteSection(rawPath, "", p.IncludeBacklinks)
+		note, err := v.readNote(ReadNoteParams{
+			Path:             rawPath,
+			MaxBytes:         maxBytes,
+			IncludeBacklinks: &inc,
+		})
 		if err != nil {
 			out = append(out, BatchReadItem{Path: rawPath, Error: err.Error()})
 			continue
 		}
-		truncated := false
-		if len(note.Body) > maxBytes {
-			note.Body = note.Body[:maxBytes]
-			truncated = true
-		}
 		out = append(out, BatchReadItem{
 			Path:      note.Path,
 			Note:      &note,
-			Truncated: truncated,
+			Truncated: note.Truncated,
 		})
 	}
 	return out, nil
 }
 
-type VaultStatsResult struct {
-	NoteCount       int `json:"note_count"`
-	FolderCount     int `json:"folder_count"`
-	TagCount        int `json:"tag_count"`
-	TotalLinks      int `json:"total_links"`
-	BrokenLinkCount int `json:"broken_link_count"`
-	OrphanCount     int `json:"orphan_count"`
+// AuditParams scopes a vault audit and chooses how much detail comes back.
+// Counts are always reported; Detail also returns the lists, bounded by Limit.
+type AuditParams struct {
+	Folder string `json:"folder,omitempty"`
+	Detail bool   `json:"detail,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
 }
 
-// GetVaultStats returns note, folder, tag, link, broken-link, and orphan counts.
-func (v *Vault) GetVaultStats(folder string) (VaultStatsResult, error) {
-	startDir, _, err := v.guard.ResolveFolder(folder)
+// BrokenLink is one unresolved wikilink: the note holding it and the target it
+// names. Useful for repair, which the counts alone cannot drive.
+type BrokenLink struct {
+	SourcePath string `json:"source_path"`
+	Target     string `json:"target"`
+}
+
+// AuditResult reports vault shape and link health in one pass over the notes.
+// The counts answer "how healthy is this"; Detail answers "where exactly".
+type AuditResult struct {
+	NoteCount       int           `json:"note_count"`
+	FolderCount     int           `json:"folder_count"`
+	TagCount        int           `json:"tag_count"`
+	TotalLinks      int           `json:"total_links"`
+	BrokenLinkCount int           `json:"broken_link_count"`
+	OrphanCount     int           `json:"orphan_count"`
+	BrokenLinks     []BrokenLink  `json:"broken_links,omitempty"`
+	OrphanNotes     []NoteSummary `json:"orphan_notes,omitempty"`
+}
+
+// AuditVault walks the vault once and reports shape, link health, and orphans.
+// It replaces three separate tools that each walked the vault to produce one
+// slice of this answer.
+func (v *Vault) AuditVault(p AuditParams) (AuditResult, error) {
+	if p.Limit <= 0 || p.Limit > 500 {
+		p.Limit = 100
+	}
+	startDir, _, err := v.guard.ResolveFolder(p.Folder)
 	if err != nil {
-		return VaultStatsResult{}, err
+		return AuditResult{}, err
 	}
 	idx := v.indexMarkdownNotes()
+
+	// Incoming links are vault-wide by definition: an orphan inside a subfolder
+	// is not an orphan if a note outside that folder links to it.
 	incoming := map[string]struct{}{}
-	_ = v.walkMarkdown(v.guard.Root(), func(absPath, relSlash string, _ fs.DirEntry) error {
+	if err := v.walkMarkdown(v.guard.Root(), func(absPath, relSlash string, _ fs.DirEntry) error {
 		rawBytes, rErr := os.ReadFile(absPath)
 		if rErr != nil {
 			return nil
 		}
 		_, body, _ := SplitFrontmatter(string(rawBytes))
 		for _, target := range ExtractWikiLinks(body) {
-			if p, ok := idx.resolveTarget(target); ok && p != relSlash {
-				incoming[p] = struct{}{}
+			if to, ok := idx.resolveTarget(target); ok && to != relSlash {
+				incoming[to] = struct{}{}
 			}
 		}
 		return nil
-	})
+	}); err != nil && !errors.Is(err, fs.SkipAll) {
+		return AuditResult{}, err
+	}
 
 	folders := map[string]struct{}{}
 	tags := map[string]struct{}{}
-	var stats VaultStatsResult
-	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
-		stats.NoteCount++
+	res := AuditResult{BrokenLinks: []BrokenLink{}, OrphanNotes: []NoteSummary{}}
+
+	if err := v.walkMarkdown(startDir, func(absPath, relSlash string, d fs.DirEntry) error {
+		res.NoteCount++
 		folders[path.Dir(relSlash)] = struct{}{}
 		if _, hasIn := incoming[relSlash]; !hasIn {
-			stats.OrphanCount++
+			res.OrphanCount++
+			if p.Detail && len(res.OrphanNotes) < p.Limit {
+				if info, iErr := d.Info(); iErr == nil {
+					res.OrphanNotes = append(res.OrphanNotes, NoteSummary{
+						Path:       relSlash,
+						SizeBytes:  info.Size(),
+						ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+						modTime:    info.ModTime(),
+					})
+				}
+			}
 		}
 		rawBytes, rErr := os.ReadFile(absPath)
 		if rErr != nil {
@@ -676,109 +893,27 @@ func (v *Vault) GetVaultStats(folder string) (VaultStatsResult, error) {
 			tags[t] = struct{}{}
 		}
 		for _, target := range ExtractWikiLinks(body) {
-			stats.TotalLinks++
+			res.TotalLinks++
 			if _, ok := idx.resolveTarget(target); !ok {
-				stats.BrokenLinkCount++
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return VaultStatsResult{}, err
-	}
-	stats.FolderCount = len(folders)
-	stats.TagCount = len(tags)
-	return stats, nil
-}
-
-type BrokenLink struct {
-	SourcePath string `json:"source_path"`
-	Target     string `json:"target"`
-}
-
-// FindBrokenLinks returns unresolved [[wikilinks]] across the vault or a subfolder.
-func (v *Vault) FindBrokenLinks(folder string, limit int) ([]BrokenLink, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	startDir, _, err := v.guard.ResolveFolder(folder)
-	if err != nil {
-		return nil, err
-	}
-	idx := v.indexMarkdownNotes()
-	out := []BrokenLink{}
-	err = v.walkMarkdown(startDir, func(absPath, relSlash string, _ fs.DirEntry) error {
-		rawBytes, rErr := os.ReadFile(absPath)
-		if rErr != nil {
-			return nil
-		}
-		_, body, _ := SplitFrontmatter(string(rawBytes))
-		for _, target := range ExtractWikiLinks(body) {
-			if _, ok := idx.resolveTarget(target); !ok {
-				out = append(out, BrokenLink{SourcePath: relSlash, Target: target})
-				if len(out) >= limit {
-					return fs.SkipAll
+				res.BrokenLinkCount++
+				if p.Detail && len(res.BrokenLinks) < p.Limit {
+					res.BrokenLinks = append(res.BrokenLinks, BrokenLink{SourcePath: relSlash, Target: target})
 				}
 			}
 		}
 		return nil
-	})
-	if err != nil && !errors.Is(err, fs.SkipAll) {
-		return nil, err
+	}); err != nil && !errors.Is(err, fs.SkipAll) {
+		return AuditResult{}, err
 	}
-	return out, nil
-}
 
-// FindOrphanNotes returns notes with no incoming wikilinks from any other note.
-func (v *Vault) FindOrphanNotes(folder string, limit int) ([]NoteSummary, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
+	res.FolderCount = len(folders)
+	res.TagCount = len(tags)
+	sort.Slice(res.OrphanNotes, func(i, j int) bool { return res.OrphanNotes[i].Path < res.OrphanNotes[j].Path })
+	if !p.Detail {
+		res.BrokenLinks = nil
+		res.OrphanNotes = nil
 	}
-	startDir, _, err := v.guard.ResolveFolder(folder)
-	if err != nil {
-		return nil, err
-	}
-	idx := v.indexMarkdownNotes()
-	incoming := map[string]struct{}{}
-	_ = v.walkMarkdown(v.guard.Root(), func(absPath, relSlash string, _ fs.DirEntry) error {
-		rawBytes, rErr := os.ReadFile(absPath)
-		if rErr != nil {
-			return nil
-		}
-		_, body, _ := SplitFrontmatter(string(rawBytes))
-		for _, target := range ExtractWikiLinks(body) {
-			if p, ok := idx.resolveTarget(target); ok && p != relSlash {
-				incoming[p] = struct{}{}
-			}
-		}
-		return nil
-	})
-
-	out := []NoteSummary{}
-	err = v.walkMarkdown(startDir, func(_ string, relSlash string, d fs.DirEntry) error {
-		if _, hasIn := incoming[relSlash]; hasIn {
-			return nil
-		}
-		info, iErr := d.Info()
-		if iErr != nil {
-			return nil
-		}
-		out = append(out, NoteSummary{
-			Path:       relSlash,
-			SizeBytes:  info.Size(),
-			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
-			modTime:    info.ModTime(),
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	return res, nil
 }
 
 type VaultContextParams struct {
@@ -1024,6 +1159,14 @@ func (v *Vault) CreateNote(p CreateNoteParams) (string, error) {
 	return normRel, nil
 }
 
+// PatchResult reports what a patch actually did. Replaced counts the
+// occurrences changed: a replace_all that hit three sites and one that hit a
+// single site are indistinguishable from the file alone.
+type PatchResult struct {
+	Path     string `json:"path"`
+	Replaced int    `json:"replaced"`
+}
+
 type PatchNoteParams struct {
 	Path       string `json:"path"`
 	Mode       string `json:"mode"` // "append" | "prepend" | "append_heading" | "replace_heading" | "replace_text"
@@ -1033,18 +1176,19 @@ type PatchNoteParams struct {
 	ReplaceAll bool   `json:"replace_all,omitempty"`
 }
 
-func (v *Vault) PatchNote(p PatchNoteParams) (string, error) {
+func (v *Vault) PatchNote(p PatchNoteParams) (PatchResult, error) {
 	absPath, normRel, err := v.guard.ResolveNote(p.Path, true, writeExts)
 	if err != nil {
-		return "", err
+		return PatchResult{}, err
 	}
 	rawBytes, err := os.ReadFile(absPath)
 	if err != nil {
-		return "", err
+		return PatchResult{}, err
 	}
 	props, body, hasFM := SplitFrontmatter(string(rawBytes))
 
 	var newBody string
+	replaced := 1
 	switch p.Mode {
 	case "append":
 		if body != "" && !strings.HasSuffix(body, "\n") {
@@ -1059,41 +1203,67 @@ func (v *Vault) PatchNote(p PatchNoteParams) (string, error) {
 		newBody = p.Content + sep + body
 	case "replace_text":
 		if p.OldText == "" {
-			return "", errors.New("old_text is required for mode=replace_text")
+			return PatchResult{}, errors.New("old_text is required for mode=replace_text")
 		}
-		if !strings.Contains(body, p.OldText) {
-			return "", fmt.Errorf("old_text not found in %s", normRel)
+		n := strings.Count(body, p.OldText)
+		if n == 0 {
+			return PatchResult{}, fmt.Errorf("old_text not found in %s", normRel)
+		}
+		// An ambiguous match used to replace the first occurrence silently,
+		// which edits the wrong region and still reports success. Refuse it and
+		// name the lines, so the caller can widen old_text or say replace_all.
+		if n > 1 && !p.ReplaceAll {
+			return PatchResult{}, fmt.Errorf(
+				"old_text matches %d times in %s (lines %s). Pass replace_all=true to change all of them, or use a longer old_text to name one.",
+				n, normRel, occurrenceLines(body, p.OldText))
 		}
 		if p.ReplaceAll {
 			newBody = strings.ReplaceAll(body, p.OldText, p.Content)
+			replaced = n
 		} else {
 			newBody = strings.Replace(body, p.OldText, p.Content, 1)
 		}
 	case "append_heading", "replace_heading":
 		if strings.TrimSpace(p.Heading) == "" {
-			return "", fmt.Errorf("heading is required for mode=%s", p.Mode)
+			return PatchResult{}, fmt.Errorf("heading is required for mode=%s", p.Mode)
 		}
 		newBody, err = patchHeadingSection(body, p.Heading, p.Content, p.Mode == "replace_heading")
 		if err != nil {
-			return "", err
+			return PatchResult{}, err
 		}
 	default:
-		return "", fmt.Errorf("unsupported patch mode %q", p.Mode)
+		return PatchResult{}, fmt.Errorf("unsupported patch mode %q", p.Mode)
 	}
 
 	var final string
 	if hasFM {
 		final, err = RenderNote(props, newBody)
 		if err != nil {
-			return "", err
+			return PatchResult{}, err
 		}
 	} else {
 		final = newBody
 	}
 	if err := os.WriteFile(absPath, []byte(final), 0o644); err != nil {
-		return "", err
+		return PatchResult{}, err
 	}
-	return normRel, nil
+	return PatchResult{Path: normRel, Replaced: replaced}, nil
+}
+
+// occurrenceLines lists the 1-based line numbers holding needle. A line with
+// two occurrences is listed once: the numbers point at the region to narrow,
+// not at individual matches.
+func occurrenceLines(body, needle string) string {
+	found := []string{}
+	for i, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
+		if strings.Contains(line, needle) {
+			found = append(found, strconv.Itoa(i+1))
+			if len(found) == 10 {
+				break
+			}
+		}
+	}
+	return strings.Join(found, ", ")
 }
 
 func findHeadingSection(lines []string, targetHeading string) (startIdx, endIdx, startLevel int, ok bool) {
@@ -1289,17 +1459,19 @@ func (v *Vault) DailyAppend(p DailyAppendParams) (string, error) {
 		}
 		// Heading doesn't exist yet: append the heading + content at EOF.
 		h := strings.TrimSpace(strings.TrimLeft(p.Heading, "#"))
-		return v.PatchNote(PatchNoteParams{
+		r, err := v.PatchNote(PatchNoteParams{
 			Path:    normRel,
 			Mode:    "append",
 			Content: fmt.Sprintf("\n## %s\n%s\n", h, strings.TrimRight(p.Content, "\n")),
 		})
+		return r.Path, err
 	}
-	return v.PatchNote(PatchNoteParams{
+	r, err := v.PatchNote(PatchNoteParams{
 		Path:    normRel,
 		Mode:    "append",
 		Content: strings.TrimRight(p.Content, "\n") + "\n",
 	})
+	return r.Path, err
 }
 
 type MoveNoteResult struct {
@@ -1592,6 +1764,51 @@ func (v *Vault) BatchUpdateProperties(p BatchUpdatePropertiesParams) ([]BatchUpd
 			continue
 		}
 		out = append(out, BatchUpdatePropertiesItem{Path: rawPath, Frontmatter: props})
+	}
+	return out, nil
+}
+
+/* ------------------------------------------------------------------------- *
+ * Batch Patching
+ * ------------------------------------------------------------------------- */
+
+// MaxBatchPatches bounds one batch call, matching batch_update_properties.
+const MaxBatchPatches = 50
+
+// BatchPatchEdit is one note's patch, identical in shape to a patch_note call.
+type BatchPatchEdit = PatchNoteParams
+
+// BatchPatchParams applies several independent patches in one call. Each edit
+// carries its own path, so a failure in one does not block the rest — every
+// result reports its own outcome, and an ambiguous replace_text refuses that
+// edit alone rather than the batch.
+type BatchPatchParams struct {
+	Edits []BatchPatchEdit `json:"edits"`
+}
+
+// BatchPatchItem reports one edit's outcome: the note it touched, how many
+// occurrences changed, or why it did not happen.
+type BatchPatchItem struct {
+	Path     string `json:"path"`
+	Replaced int    `json:"replaced,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+func (v *Vault) BatchPatchNotes(p BatchPatchParams) ([]BatchPatchItem, error) {
+	if len(p.Edits) == 0 {
+		return nil, errors.New("edits is required")
+	}
+	if len(p.Edits) > MaxBatchPatches {
+		return nil, fmt.Errorf("edits exceeds maximum of %d", MaxBatchPatches)
+	}
+	out := make([]BatchPatchItem, 0, len(p.Edits))
+	for _, edit := range p.Edits {
+		r, err := v.PatchNote(edit)
+		if err != nil {
+			out = append(out, BatchPatchItem{Path: edit.Path, Error: err.Error()})
+			continue
+		}
+		out = append(out, BatchPatchItem{Path: r.Path, Replaced: r.Replaced})
 	}
 	return out, nil
 }

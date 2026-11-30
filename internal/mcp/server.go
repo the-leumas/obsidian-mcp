@@ -159,7 +159,7 @@ func Tools() []ToolDef {
 		},
 		{
 			Name:        "read_note",
-			Description: "Read a note from the Obsidian vault along with parsed YAML frontmatter, tags, outgoing wikilinks, and optional incoming backlinks.",
+			Description: "Read a note with line-numbered content, an explicit line range, and a content hash, plus parsed YAML frontmatter, tags, outgoing wikilinks, and optional backlinks. Cite as 'path lines N-M'.",
 			Annotations: ToolAnnotations{
 				Title:           "Read note",
 				ReadOnlyHint:    true,
@@ -172,6 +172,10 @@ func Tools() []ToolDef {
 				"properties": map[string]any{
 					"path":              map[string]any{"type": "string", "description": "Vault-relative path to the note (e.g. 'Projects/Paragon.md' or 'Projects/Paragon')."},
 					"heading":           map[string]any{"type": "string", "description": "Optional heading text to read only that section instead of the entire note."},
+					"start_line":        map[string]any{"type": "integer", "minimum": 1, "description": "Optional 1-based first line to read. Narrows within a heading section."},
+					"end_line":          map[string]any{"type": "integer", "minimum": 1, "description": "Optional 1-based last line to read."},
+					"max_bytes":         map[string]any{"type": "integer", "minimum": 256, "maximum": 131072, "description": "Byte budget before truncation, applied at a line boundary (default 32768)."},
+					"outline_only":      map[string]any{"type": "boolean", "description": "Return only the heading lines, with their line numbers."},
 					"include_backlinks": map[string]any{"type": "boolean", "description": "Include incoming backlinks from other notes (default true)."},
 				},
 				"required": []string{"path"},
@@ -271,24 +275,6 @@ func Tools() []ToolDef {
 			},
 		},
 		{
-			Name:        "get_note_outline",
-			Description: "Return the heading structure (level, text, and 1-based line number) for a Markdown note.",
-			Annotations: ToolAnnotations{
-				Title:           "Get note outline",
-				ReadOnlyHint:    true,
-				DestructiveHint: false,
-				IdempotentHint:  true,
-				OpenWorldHint:   false,
-			},
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "description": "Vault-relative path to the note."},
-				},
-				"required": []string{"path"},
-			},
-		},
-		{
 			Name:        "batch_read_notes",
 			Description: "Read up to 20 notes in one call with bounded body sizes per note.",
 			Annotations: ToolAnnotations{
@@ -309,27 +295,44 @@ func Tools() []ToolDef {
 			},
 		},
 		{
-			Name:        "get_vault_stats",
-			Description: "Return note, folder, tag, link, broken-link, and orphan counts for the vault or a subfolder.",
+			Name:        "batch_patch_notes",
+			Description: "Apply up to 50 independent patches in one call. Each edit is a full patch_note spec with its own path, so one failure does not block the rest and every result reports its own outcome.",
 			Annotations: ToolAnnotations{
-				Title:           "Get vault stats",
-				ReadOnlyHint:    true,
+				Title:           "Batch patch notes",
+				ReadOnlyHint:    false,
 				DestructiveHint: false,
-				IdempotentHint:  true,
+				IdempotentHint:  false,
 				OpenWorldHint:   false,
 			},
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope stats."},
+					"edits": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": 50,
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"path":        map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+								"mode":        map[string]any{"type": "string", "enum": []string{"append", "prepend", "append_heading", "replace_heading", "replace_text"}, "description": "Patch strategy."},
+								"content":     map[string]any{"type": "string", "description": "Text to insert or replace with."},
+								"heading":     map[string]any{"type": "string", "description": "Target heading text (required for append_heading and replace_heading)."},
+								"old_text":    map[string]any{"type": "string", "description": "Exact existing text to replace (required for replace_text)."},
+								"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences in replace_text mode (default false)."},
+							},
+							"required": []string{"path", "mode", "content"},
+						},
+					},
 				},
+				"required": []string{"edits"},
 			},
 		},
 		{
-			Name:        "find_broken_links",
-			Description: "Find unresolved [[wikilinks]] across the vault or a subfolder.",
+			Name:        "audit_vault",
+			Description: "Audit the vault in one pass: note, folder, tag, link, broken-link, and orphan counts. With detail=true, also return the broken links and orphan notes (bounded by limit).",
 			Annotations: ToolAnnotations{
-				Title:           "Find broken links",
+				Title:           "Audit vault",
 				ReadOnlyHint:    true,
 				DestructiveHint: false,
 				IdempotentHint:  true,
@@ -338,26 +341,9 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the scan."},
-					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum broken links to return (default 100)."},
-				},
-			},
-		},
-		{
-			Name:        "find_orphan_notes",
-			Description: "Find Markdown notes with no incoming wikilinks from any other note.",
-			Annotations: ToolAnnotations{
-				Title:           "Find orphan notes",
-				ReadOnlyHint:    true,
-				DestructiveHint: false,
-				IdempotentHint:  true,
-				OpenWorldHint:   false,
-			},
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the scan."},
-					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum orphan notes to return (default 100)."},
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the audit."},
+					"detail": map[string]any{"type": "boolean", "description": "Include the broken-link and orphan lists, not just their counts (default false)."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum broken links and orphan notes to return when detail=true (default 100)."},
 				},
 			},
 		},
@@ -744,19 +730,11 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		}
 		return encode(v.SearchVault(args))
 	case "read_note":
-		var args struct {
-			Path             string `json:"path"`
-			Heading          string `json:"heading"`
-			IncludeBacklinks *bool  `json:"include_backlinks"`
-		}
+		var args vault.ReadNoteParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		inc := true
-		if args.IncludeBacklinks != nil {
-			inc = *args.IncludeBacklinks
-		}
-		return encode(v.ReadNoteSection(args.Path, args.Heading, inc))
+		return encode(v.ReadNote(args))
 	case "list_notes":
 		var args vault.ListNotesParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -793,46 +771,18 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 			return "invalid arguments: " + err.Error(), true
 		}
 		return encode(v.GraphNeighbors(args.Path))
-	case "get_note_outline":
-		var args struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return "invalid arguments: " + err.Error(), true
-		}
-		return encode(v.GetNoteOutline(args.Path))
 	case "batch_read_notes":
 		var args vault.BatchReadParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
 		return encode(v.BatchReadNotes(args))
-	case "get_vault_stats":
-		var args struct {
-			Folder string `json:"folder"`
-		}
+	case "audit_vault":
+		var args vault.AuditParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(v.GetVaultStats(args.Folder))
-	case "find_broken_links":
-		var args struct {
-			Folder string `json:"folder"`
-			Limit  int    `json:"limit"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return "invalid arguments: " + err.Error(), true
-		}
-		return encode(v.FindBrokenLinks(args.Folder, args.Limit))
-	case "find_orphan_notes":
-		var args struct {
-			Folder string `json:"folder"`
-			Limit  int    `json:"limit"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return "invalid arguments: " + err.Error(), true
-		}
-		return encode(v.FindOrphanNotes(args.Folder, args.Limit))
+		return encode(v.AuditVault(args))
 	case "vault_context":
 		var args vault.VaultContextParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -846,13 +796,18 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		}
 		p, err := v.CreateNote(args)
 		return encode(map[string]any{"created": p}, err)
+	case "batch_patch_notes":
+		var args vault.BatchPatchParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.BatchPatchNotes(args))
 	case "patch_note":
 		var args vault.PatchNoteParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		p, err := v.PatchNote(args)
-		return encode(map[string]any{"patched": p}, err)
+		return encode(v.PatchNote(args))
 	case "update_properties":
 		var args vault.UpdatePropertiesParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {

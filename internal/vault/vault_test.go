@@ -45,21 +45,21 @@ func TestGuardrails(t *testing.T) {
 	v, dir := setupTestVault(t)
 
 	// Path traversal
-	if _, err := v.ReadNote("../outside.md", false); !errors.Is(err, ErrOutsideVault) {
+	if _, err := v.ReadNote(ReadNoteParams{Path: "../outside.md", IncludeBacklinks: boolPtr(false)}); !errors.Is(err, ErrOutsideVault) {
 		t.Fatalf("expected ErrOutsideVault, got %v", err)
 	}
 	// Protected dirs
-	if _, err := v.ReadNote(".obsidian/app.json", false); err == nil {
+	if _, err := v.ReadNote(ReadNoteParams{Path: ".obsidian/app.json", IncludeBacklinks: boolPtr(false)}); err == nil {
 		t.Fatal("expected error reading .obsidian")
 	}
 	if _, err := v.CreateNote(CreateNoteParams{Path: ".git/pwn.md", Content: "x"}); !errors.Is(err, ErrProtectedPath) {
 		t.Fatalf("expected ErrProtectedPath, got %v", err)
 	}
 	// .agentignore
-	if _, err := v.ReadNote("Private/diary.md", false); !errors.Is(err, ErrIgnoredPath) {
+	if _, err := v.ReadNote(ReadNoteParams{Path: "Private/diary.md", IncludeBacklinks: boolPtr(false)}); !errors.Is(err, ErrIgnoredPath) {
 		t.Fatalf("expected ErrIgnoredPath for Private/, got %v", err)
 	}
-	if _, err := v.ReadNote("secret-keys.md", false); !errors.Is(err, ErrIgnoredPath) {
+	if _, err := v.ReadNote(ReadNoteParams{Path: "secret-keys.md", IncludeBacklinks: boolPtr(false)}); !errors.Is(err, ErrIgnoredPath) {
 		t.Fatalf("expected ErrIgnoredPath for secret-*.md, got %v", err)
 	}
 
@@ -73,7 +73,7 @@ func TestGuardrails(t *testing.T) {
 	if err := os.Symlink(outsideFile, linkPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.ReadNote("evil-link.md", false); !errors.Is(err, ErrOutsideVault) {
+	if _, err := v.ReadNote(ReadNoteParams{Path: "evil-link.md", IncludeBacklinks: boolPtr(false)}); !errors.Is(err, ErrOutsideVault) {
 		t.Fatalf("expected ErrOutsideVault for symlink escape, got %v", err)
 	}
 }
@@ -105,7 +105,7 @@ func TestVaultReadWriteWorkflow(t *testing.T) {
 	}
 
 	// Read note + backlinks + tags
-	note, err := v.ReadNote("Projects/Paragon", true)
+	note, err := v.ReadNote(ReadNoteParams{Path: "Projects/Paragon", IncludeBacklinks: boolPtr(true)})
 	if err != nil {
 		t.Fatalf("ReadNote: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestVaultReadWriteWorkflow(t *testing.T) {
 	if len(moved.UpdatedLinks) != 1 || moved.UpdatedLinks[0] != "Architecture.md" {
 		t.Fatalf("expected Architecture.md link rewrite, got %v", moved.UpdatedLinks)
 	}
-	archNote, err := v.ReadNote("Architecture.md", false)
+	archNote, err := v.ReadNote(ReadNoteParams{Path: "Architecture.md", IncludeBacklinks: boolPtr(false)})
 	if err != nil || !strings.Contains(archNote.Body, "[[Projects/ParagonGateway|Paragon Gateway]]") {
 		t.Fatalf("wikilink not rewritten cleanly: %s", archNote.Body)
 	}
@@ -234,15 +234,19 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 		t.Fatalf("expected UnresolvedLinks [Missing], got %v", gn.UnresolvedLinks)
 	}
 
-	// ReadNoteSection returns only the requested heading section.
-	sec, err := v.ReadNoteSection("Sub/Target.md", "Details", false)
+	// A heading section read is line-numbered, and its range says where it came from.
+	sec, err := v.ReadNote(ReadNoteParams{Path: "Sub/Target.md", Heading: "Details", IncludeBacklinks: boolPtr(false)})
 	if err != nil {
-		t.Fatalf("ReadNoteSection: %v", err)
+		t.Fatalf("heading section read: %v", err)
 	}
-	if sec.Body != "## Details\nLine A\n" {
+	// Body is line-numbered, and the range says where it came from.
+	if sec.Body != " 3 | ## Details\n 4 | Line A\n 5 | " {
 		t.Fatalf("unexpected section body: %q", sec.Body)
 	}
-	if _, err := v.ReadNoteSection("Sub/Target.md", "DoesNotExist", false); err == nil {
+	if sec.StartLine != 3 || sec.EndLine != 5 || sec.TotalLines != 7 {
+		t.Fatalf("unexpected section range: %d..%d of %d", sec.StartLine, sec.EndLine, sec.TotalLines)
+	}
+	if _, err := v.ReadNote(ReadNoteParams{Path: "Sub/Target.md", Heading: "DoesNotExist"}); err == nil {
 		t.Fatal("expected error for missing heading")
 	}
 
@@ -264,7 +268,7 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 		t.Fatalf("unexpected ListFolders result: %+v", folders)
 	}
 
-	// GetNoteOutline skips fenced code blocks and returns 1-based line numbers.
+	// outline_only skips fenced code blocks and keeps real line numbers.
 	if _, err := v.CreateNote(CreateNoteParams{
 		Path:        "Outline.md",
 		Frontmatter: map[string]any{"title": "Outline"},
@@ -272,12 +276,16 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	outline, err := v.GetNoteOutline("Outline.md")
+	outline, err := v.ReadNote(ReadNoteParams{Path: "Outline.md", OutlineOnly: true, IncludeBacklinks: boolPtr(false)})
 	if err != nil {
-		t.Fatalf("GetNoteOutline: %v", err)
+		t.Fatalf("outline read: %v", err)
 	}
-	if len(outline.Headings) != 2 || outline.Headings[0].Text != "Top" || outline.Headings[1].Text != "RealSection" {
-		t.Fatalf("unexpected outline: %+v", outline.Headings)
+	// Fenced code is not prose, so a heading inside a fence is not an outline entry.
+	if !strings.Contains(outline.Body, "1 | # Top") || !strings.Contains(outline.Body, "5 | ## RealSection") {
+		t.Fatalf("unexpected outline: %q", outline.Body)
+	}
+	if strings.Contains(outline.Body, "NotAHeading") {
+		t.Fatalf("outline took a heading from inside a code fence: %q", outline.Body)
 	}
 
 	// BatchReadNotes reads multiple notes and reports per-item errors cleanly.
@@ -292,21 +300,26 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 		t.Fatalf("unexpected BatchReadNotes result: %+v", batch)
 	}
 
-	// GetVaultStats, FindBrokenLinks, FindOrphanNotes.
-	stats, err := v.GetVaultStats("")
+	// AuditVault reports counts, and with detail the lists behind them.
+	audit, err := v.AuditVault(AuditParams{})
 	if err != nil {
-		t.Fatalf("GetVaultStats: %v", err)
+		t.Fatalf("AuditVault: %v", err)
 	}
-	if stats.NoteCount != 3 || stats.BrokenLinkCount != 1 || stats.OrphanCount != 2 {
-		t.Fatalf("unexpected stats: %+v", stats)
+	if audit.NoteCount != 3 || audit.BrokenLinkCount != 1 || audit.OrphanCount != 2 {
+		t.Fatalf("unexpected audit counts: %+v", audit)
 	}
-	broken, err := v.FindBrokenLinks("", 50)
-	if err != nil || len(broken) != 1 || broken[0].Target != "Missing" {
-		t.Fatalf("unexpected FindBrokenLinks: %+v err=%v", broken, err)
+	if len(audit.BrokenLinks) != 0 || len(audit.OrphanNotes) != 0 {
+		t.Fatalf("detail lists returned without detail=true: %+v", audit)
 	}
-	orphans, err := v.FindOrphanNotes("", 50)
-	if err != nil || len(orphans) != 2 {
-		t.Fatalf("unexpected FindOrphanNotes: %+v err=%v", orphans, err)
+	detail, err := v.AuditVault(AuditParams{Detail: true})
+	if err != nil {
+		t.Fatalf("AuditVault detail: %v", err)
+	}
+	if len(detail.BrokenLinks) != 1 || detail.BrokenLinks[0].Target != "Missing" {
+		t.Fatalf("unexpected broken links: %+v", detail.BrokenLinks)
+	}
+	if len(detail.OrphanNotes) != 2 {
+		t.Fatalf("unexpected orphan notes: %+v", detail.OrphanNotes)
 	}
 
 	// VaultContext gathers scored matches, folders, shared tags, and unresolved links.
@@ -340,3 +353,6 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 		t.Fatalf("unexpected BatchUpdateProperties: %+v err=%v", batchedProps, err)
 	}
 }
+
+// boolPtr lets a test set an optional *bool without a throwaway variable.
+func boolPtr(b bool) *bool { return &b }
