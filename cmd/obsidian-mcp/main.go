@@ -19,6 +19,10 @@ var version = "dev"
 type vaultSpec struct {
 	Name string
 	Path string
+	// CurrentlyOpen marks the vault Obsidian reports as open right now. Only
+	// meaningful for vaults that came from the registry; it is what makes the
+	// default a fact rather than a guess.
+	CurrentlyOpen bool
 }
 
 type startupConfig struct {
@@ -28,6 +32,7 @@ type startupConfig struct {
 	Discover         bool
 	DiscoverExplicit bool
 	DiscoverRoot     string
+	ObsidianConfig   bool
 	DailyFolder      string
 	DailyFormat      string
 }
@@ -38,6 +43,7 @@ func main() {
 	defaultVaultFlag := flag.String("default-vault", os.Getenv("OBSIDIAN_DEFAULT_VAULT"), "Optional default vault name or path (or set OBSIDIAN_DEFAULT_VAULT)")
 	discoverFlag := flag.Bool("discover", envBool("OBSIDIAN_DISCOVER"), "Auto-discover folders containing .obsidian under --discover-root (defaults to true when no vault is configured; set --discover=false or OBSIDIAN_DISCOVER=0 to disable)")
 	discoverRoot := flag.String("discover-root", os.Getenv("OBSIDIAN_DISCOVER_ROOT"), "Root directory for vault auto-discovery (defaults to user home directory)")
+	useObsidianConfig := flag.Bool("obsidian-config", !envBool("OBSIDIAN_DISABLE_CONFIG_STATE"), "Read Obsidian's own vault registry (obsidian.json) first, so nested vaults and the open vault are both known. Set false to always use filesystem discovery")
 	dailyFolder := flag.String("daily-folder", os.Getenv("OBSIDIAN_DAILY_FOLDER"), "Optional vault-relative folder for daily notes (e.g. Daily)")
 	dailyFormat := flag.String("daily-format", os.Getenv("OBSIDIAN_DAILY_FORMAT"), "Optional Go date format for daily note filenames (default 2006-01-02)")
 	showVersion := flag.Bool("version", false, "Print the server version and exit")
@@ -65,6 +71,7 @@ func main() {
 		Discover:         *discoverFlag,
 		DiscoverExplicit: setFlags["discover"] || strings.TrimSpace(os.Getenv("OBSIDIAN_DISCOVER")) != "",
 		DiscoverRoot:     strings.TrimSpace(*discoverRoot),
+		ObsidianConfig:   *useObsidianConfig,
 		DailyFolder:      strings.TrimSpace(*dailyFolder),
 		DailyFormat:      strings.TrimSpace(*dailyFormat),
 	}
@@ -100,12 +107,25 @@ func resolveStartupVaults(cfg startupConfig) ([]mcp.VaultEntry, []string) {
 		}
 	}
 
-	// Auto-discover when explicitly requested OR when no explicit vault paths were given
-	// (unless the user explicitly disabled discovery with --discover=false / OBSIDIAN_DISCOVER=0).
-	shouldDiscover := cfg.Discover
-	if !cfg.DiscoverExplicit && cfg.Vault == "" && cfg.Vaults == "" {
-		shouldDiscover = true
+	// Vault sources, in precedence order:
+	//
+	//  1. --vault / --vaults          the user named them; nothing else is read
+	//  2. Obsidian's own registry     every vault they have opened, nested ones
+	//                                 included, with the open one marked
+	//  3. filesystem discovery        fallback when the registry is absent or the
+	//                                 user turned it off
+	explicitVaults := cfg.Vault != "" || cfg.Vaults != ""
+
+	useConfig := cfg.ObsidianConfig && !explicitVaults
+	if useConfig {
+		for _, v := range readObsidianConfigVaults() {
+			specs = append(specs, vaultSpec{Path: v.Path, CurrentlyOpen: v.Currently})
+		}
 	}
+
+	// Discovery also runs when explicitly asked for even alongside other sources,
+	// and automatically when nothing else produced a vault.
+	shouldDiscover := cfg.Discover || (!explicitVaults && len(specs) == 0)
 
 	if shouldDiscover {
 		root := cfg.DiscoverRoot
@@ -205,7 +225,10 @@ func discoverVaults(root string, maxDepth int) []string {
 		obsDir := filepath.Join(path, ".obsidian")
 		if info, statErr := os.Stat(obsDir); statErr == nil && info.IsDir() {
 			found = append(found, path)
-			return filepath.SkipDir
+			// Keep descending: a vault can live inside another vault's folder,
+			// and skipping here would leave the nested one invisible. maxDepth
+			// and the skip list keep this bounded.
+			return nil
 		}
 		return nil
 	})
@@ -244,9 +267,12 @@ func registerVaults(specs []vaultSpec, opts vault.Options, defaultTarget string)
 		// an unguessable name like "Soul_Conduit-2" to paper over an ambiguity
 		// that the resolver is better placed to report.
 		entries = append(entries, mcp.VaultEntry{
-			Name:    baseName,
-			Path:    realRoot,
-			Default: false,
+			Name: baseName,
+			Path: realRoot,
+			// Set here rather than by index later: `entries` only holds the
+			// vaults that registered, so an index into `specs` would point at
+			// the wrong vault whenever one was skipped.
+			Default: spec.CurrentlyOpen,
 			Vault:   v,
 		})
 	}
@@ -283,7 +309,20 @@ func registerVaults(specs []vaultSpec, opts vault.Options, defaultTarget string)
 			entries[0].Default = true
 		}
 	} else {
-		entries[0].Default = true
+		// With no explicit default, the vault Obsidian reports as open wins: it
+		// is the one the user is looking at, so it is the one they mean. The
+		// per-entry flag was set when the entry was built, so only a fallback is
+		// needed here.
+		hasOpen := false
+		for _, e := range entries {
+			if e.Default {
+				hasOpen = true
+				break
+			}
+		}
+		if !hasOpen {
+			entries[0].Default = true
+		}
 	}
 
 	return entries, warnings

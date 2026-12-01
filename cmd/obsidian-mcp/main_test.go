@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,5 +63,148 @@ func TestResolveStartupVaults_InvalidVaultWarnsInsteadOfFailing(t *testing.T) {
 	}
 	if len(warnings) == 0 {
 		t.Fatal("expected warning for non-existent vault path")
+	}
+}
+
+// A vault nested inside another vault's folder is invisible to a walk that
+// stops when it finds the outer vault: skipping the directory hides everything
+// below it, Obsidian itself opens vaults that way.
+func TestDiscoverVaultsFindsNestedVaults(t *testing.T) {
+	root := t.TempDir()
+	outer := filepath.Join(root, "Outer")
+	inner := filepath.Join(outer, "Inner")
+	sibling := filepath.Join(root, "Sibling")
+	for _, dir := range []string{outer, inner, sibling} {
+		if err := os.MkdirAll(filepath.Join(dir, ".obsidian"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A real note in the nested vault, so it is unmistakably a vault and not an
+	// empty stub directory.
+	if err := os.WriteFile(filepath.Join(inner, "note.md"), []byte("# note"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	found := discoverVaults(root, 6)
+	sawOuter, sawInner, sawSibling := false, false, false
+	for _, p := range found {
+		switch p {
+		case outer:
+			sawOuter = true
+		case inner:
+			sawInner = true
+		case sibling:
+			sawSibling = true
+		}
+	}
+	if !sawOuter || !sawSibling {
+		t.Fatalf("expected the outer vault and the sibling vault, got %v", found)
+	}
+	if !sawInner {
+		t.Fatalf("nested vault %q was never discovered: %v", inner, found)
+	}
+}
+
+// A vault under a dot-prefixed directory is not a vault Obsidian would ever
+// open, and the walk skips dot directories wholesale, so it stays hidden. The
+// registry path covers that case by listing paths directly; discovery is the
+// fallback and this documents what it does.
+func TestDiscoverVaultsSkipsDotDirectories(t *testing.T) {
+	root := t.TempDir()
+	hidden := filepath.Join(root, ".hidden", "Vault")
+	if err := os.MkdirAll(filepath.Join(hidden, ".obsidian"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	found := discoverVaults(root, 6)
+	for _, p := range found {
+		if p == hidden {
+			t.Fatalf("vault under a dot directory should stay out of discovery: %v", found)
+		}
+	}
+}
+
+// The registry decides the default when nothing names one: the vault Obsidian
+// reports as open is the one the user is looking at. Before this, the default
+// was registration order, which is alphabetical and therefore arbitrary.
+func TestObsidianConfigMarksOpenVaultAsDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	cfgDir := filepath.Join(home, ".config", "obsidian")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	alpha := t.TempDir()
+	beta := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(alpha, ".obsidian"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(beta, ".obsidian"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// beta is open; alpha is the more recently opened by timestamp, so only the
+	// open flag can make beta win.
+	cfg := map[string]any{"vaults": map[string]any{
+		"a": map[string]any{"path": alpha, "ts": 2000},
+		"b": map[string]any{"path": beta, "ts": 1000, "open": true},
+	}}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "obsidian.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, warnings := resolveStartupVaults(startupConfig{ObsidianConfig: true})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected the two registry vaults, got %d (%+v)", len(entries), entries)
+	}
+	for _, e := range entries {
+		if e.Default && e.Path != beta {
+			t.Fatalf("default should be the open vault %q, got %q", beta, e.Path)
+		}
+		if !e.Default && e.Path == beta {
+			t.Fatalf("open vault %q was not marked default", beta)
+		}
+	}
+}
+
+// A stale registry entry names a path that no longer exists. That must not stop
+// the vaults that do exist from registering, and it must not become the default.
+func TestObsidianConfigSkipsMissingPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	cfgDir := filepath.Join(home, ".config", "obsidian")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	real := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(real, ".obsidian"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{"vaults": map[string]any{
+		"gone":  map[string]any{"path": filepath.Join(home, "does-not-exist"), "ts": 3000, "open": true},
+		"there": map[string]any{"path": real, "ts": 1000},
+	}}
+	data, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(cfgDir, "obsidian.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, warnings := resolveStartupVaults(startupConfig{ObsidianConfig: true})
+	if len(entries) != 1 || entries[0].Path != real {
+		t.Fatalf("expected only the existing vault %q, got %+v", real, entries)
+	}
+	if !entries[0].Default {
+		t.Fatal("the remaining vault should be the default")
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("expected one warning about the missing vault, got %v", warnings)
 	}
 }
