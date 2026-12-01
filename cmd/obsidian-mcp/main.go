@@ -109,23 +109,30 @@ func resolveStartupVaults(cfg startupConfig) ([]mcp.VaultEntry, []string) {
 
 	// Vault sources, in precedence order:
 	//
-	//  1. --vault / --vaults          the user named them; nothing else is read
-	//  2. Obsidian's own registry     every vault they have opened, nested ones
-	//                                 included, with the open one marked
-	//  3. filesystem discovery        fallback when the registry is absent or the
-	//                                 user turned it off
+	//  1. --vault / --vaults      the user named them; nothing else is read
+	//  2. Obsidian's registry     every vault they have opened, nested ones
+	//                             included, with the open one marked
+	//  3. filesystem discovery    everything else: any folder holding a
+	//                             .obsidian directory is a vault, whether or not
+	//                             Obsidian has ever opened it
+	//
+	// The registry leads because it is the only source that knows which vault is
+	// open, and discovery follows because it is the only one that covers vaults
+	// the app has never opened. registerVaults deduplicates by real path, so a
+	// vault both sources know about registers once.
 	explicitVaults := cfg.Vault != "" || cfg.Vaults != ""
 
-	useConfig := cfg.ObsidianConfig && !explicitVaults
-	if useConfig {
+	if !explicitVaults && cfg.ObsidianConfig {
 		for _, v := range readObsidianConfigVaults() {
 			specs = append(specs, vaultSpec{Path: v.Path, CurrentlyOpen: v.Currently})
 		}
 	}
 
-	// Discovery also runs when explicitly asked for even alongside other sources,
-	// and automatically when nothing else produced a vault.
-	shouldDiscover := cfg.Discover || (!explicitVaults && len(specs) == 0)
+	// Discovery supplements the registry whenever it isn't overridden: a folder
+	// holding .obsidian is a vault whether or not the app has opened it. It is
+	// only skipped when vaults were named explicitly, or discovery was turned off
+	// with --discover=false / OBSIDIAN_DISCOVER=0.
+	shouldDiscover := cfg.Discover || (!explicitVaults && !cfg.DiscoverExplicit)
 
 	if shouldDiscover {
 		root := cfg.DiscoverRoot

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -206,5 +207,108 @@ func TestObsidianConfigSkipsMissingPaths(t *testing.T) {
 	}
 	if len(warnings) != 1 {
 		t.Fatalf("expected one warning about the missing vault, got %v", warnings)
+	}
+}
+
+// The registry and discovery cover different things, so both run: the registry
+// knows nested vaults and which one is open, discovery knows vaults the app has
+// never opened. Neither alone is the whole answer.
+func TestRegistryAndDiscoveryBothContribute(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	cfgDir := filepath.Join(home, ".config", "obsidian")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two vaults Obsidian has opened, one of them nested inside the other's
+	// folder — the case discovery alone cannot see. A third folder has .obsidian
+	// but is absent from the registry, so it arrives through discovery only.
+	opened := filepath.Join(home, "Opened")
+	nested := filepath.Join(opened, "Nested")
+	unregistered := filepath.Join(home, "Unregistered")
+	for _, dir := range []string{opened, nested, unregistered} {
+		if err := os.MkdirAll(filepath.Join(dir, ".obsidian"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := map[string]any{"vaults": map[string]any{
+		"a": map[string]any{"path": opened, "ts": 2000, "open": true},
+		"b": map[string]any{"path": nested, "ts": 1000},
+	}}
+	data, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(cfgDir, "obsidian.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, warnings := resolveStartupVaults(startupConfig{
+		ObsidianConfig: true,
+		DiscoverRoot:   home,
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 vaults, got %d: %+v", len(entries), entries)
+	}
+
+	seen := map[string]bool{}
+	for _, e := range entries {
+		seen[e.Path] = true
+		if strings.HasPrefix(e.Path, nested) && e.Path != nested {
+			t.Fatalf("unexpected vault under the nested path: %q", e.Path)
+		}
+	}
+	for _, want := range []string{opened, nested, unregistered} {
+		if !seen[want] {
+			t.Fatalf("vault %q missing from %v", want, entries)
+		}
+	}
+
+	// The open vault from the registry is still the default, even though
+	// discovery found more vaults than the registry listed.
+	for _, e := range entries {
+		if e.Default && e.Path != opened {
+			t.Fatalf("default should be the open vault %q, got %q", opened, e.Path)
+		}
+	}
+}
+
+// --discover=false turns the supplement off, leaving the registry as the only
+// source beyond the flags.
+func TestDiscoverFalseLeavesRegistryAlone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	cfgDir := filepath.Join(home, ".config", "obsidian")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opened := filepath.Join(home, "Opened")
+	unregistered := filepath.Join(home, "Unregistered")
+	for _, dir := range []string{opened, unregistered} {
+		if err := os.MkdirAll(filepath.Join(dir, ".obsidian"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := map[string]any{"vaults": map[string]any{"a": map[string]any{"path": opened, "open": true}}}
+	data, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(cfgDir, "obsidian.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, warnings := resolveStartupVaults(startupConfig{
+		ObsidianConfig:   true,
+		Discover:         false,
+		DiscoverExplicit: true,
+		DiscoverRoot:     home,
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if len(entries) != 1 || entries[0].Path != opened {
+		t.Fatalf("expected only the registered vault, got %+v", entries)
 	}
 }
