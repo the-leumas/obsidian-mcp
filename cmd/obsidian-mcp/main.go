@@ -85,6 +85,10 @@ func main() {
 	}
 
 	srv := mcp.NewMultiServer(entries, os.Stdout)
+	srv.SetVaultRefresher(func() []mcp.VaultEntry {
+		fresh, _ := resolveStartupVaults(cfg)
+		return fresh
+	})
 	if err := srv.Serve(os.Stdin); err != nil {
 		fmt.Fprintf(os.Stderr, "obsidian-mcp: serve error: %v\n", err)
 		os.Exit(1)

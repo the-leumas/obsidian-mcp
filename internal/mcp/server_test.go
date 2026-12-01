@@ -278,3 +278,74 @@ func TestAmbiguousNameNoteReportsAllDuplicateGroups(t *testing.T) {
 		t.Fatalf("got note %q, want prefix %q", note, wantPrefix)
 	}
 }
+
+func TestLiveVaultRefresh(t *testing.T) {
+	v1, err := vault.New(t.TempDir(), vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := vault.New(t.TempDir(), vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.CreateNote(vault.CreateNoteParams{Path: "Hello", Content: "from v2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	current := []VaultEntry{
+		{Name: "Alpha", Path: v1.Guard().Root(), Default: true, Vault: v1},
+	}
+	var out bytes.Buffer
+	srv := NewMultiServer(current, &out)
+	srv.SetVaultRefresher(func() []VaultEntry { return current })
+
+	// Add Beta dynamically without restarting Server.
+	current = append(current, VaultEntry{Name: "Beta", Path: v2.Guard().Root(), Vault: v2})
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_vaults","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_note","arguments":{"vault":"Beta","path":"Hello"}}}`,
+	}, "\n") + "\n"
+
+	if err := srv.Serve(strings.NewReader(input)); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], "Beta") {
+		t.Fatalf("list_vaults did not pick up dynamically added vault Beta: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "from v2") {
+		t.Fatalf("read_note did not resolve dynamically added vault Beta: %s", lines[1])
+	}
+}
+
+func TestInitializeProtocolVersionNegotiation(t *testing.T) {
+	v, err := vault.New(t.TempDir(), vault.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		req  string
+		want string
+	}{
+		{"2024-11-05", "2024-11-05"},
+		{"2025-11-25", "2025-11-25"},
+		{"2026-07-28", "2026-07-28"},
+		{"2026-01-15", "2025-11-25"},
+		{"", ProtocolVersion},
+	}
+	for _, tc := range cases {
+		var out bytes.Buffer
+		srv := NewServer(v, &out)
+		req := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + tc.req + `"}}` + "\n"
+		if err := srv.Serve(strings.NewReader(req)); err != nil {
+			t.Fatalf("Serve(%q): %v", tc.req, err)
+		}
+		if !strings.Contains(out.String(), `"protocolVersion":"`+tc.want+`"`) {
+			t.Fatalf("initialize(%q) = %s, want protocolVersion %q", tc.req, out.String(), tc.want)
+		}
+	}
+}

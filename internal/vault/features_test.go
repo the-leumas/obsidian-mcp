@@ -139,6 +139,34 @@ func TestQueryProperties(t *testing.T) {
 	if missRes.Count != 1 || missRes.Notes[0].Path != "Projects/ArchiveNote.md" {
 		t.Fatalf("expected only ArchiveNote missing due, got %+v", missRes.Notes)
 	}
+
+	// Remaining operators: neq, contains, gt, gte, exists.
+	opRes, err := v.QueryProperties(QueryPropertiesParams{
+		Folder: "Projects",
+		Where: []PropertyFilter{
+			{Key: "status", Op: "neq", Value: "archived"},
+			{Key: "tags", Op: "contains", Value: "gate"},
+			{Key: "priority", Op: "gte", Value: 1},
+			{Key: "cover", Op: "exists"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("QueryProperties neq/contains/gte/exists: %v", err)
+	}
+	if opRes.Count != 1 || opRes.Notes[0].Path != "Projects/Paragon.md" {
+		t.Fatalf("expected only Paragon for neq/contains/gte/exists, got %+v", opRes.Notes)
+	}
+
+	gtRes, err := v.QueryProperties(QueryPropertiesParams{
+		Folder: "Projects",
+		Where:  []PropertyFilter{{Key: "priority", Op: "gt", Value: 2}},
+	})
+	if err != nil {
+		t.Fatalf("QueryProperties gt: %v", err)
+	}
+	if gtRes.Count != 1 || gtRes.Notes[0].Path != "Projects/ArchiveNote.md" {
+		t.Fatalf("expected only ArchiveNote with priority > 2, got %+v", gtRes.Notes)
+	}
 }
 
 func TestFindRelatedNotes(t *testing.T) {
@@ -323,5 +351,23 @@ func TestExpectedHashOptimisticConcurrency(t *testing.T) {
 		ExpectedHash: pr.ContentHash, // stale after UpdateProperties
 	}); err == nil || !strings.Contains(err.Error(), "hash mismatch") {
 		t.Fatalf("expected hash mismatch on ToggleTask, got %v", err)
+	}
+
+	// BatchPatchNotes isolates a stale expected_hash failure without blocking a valid edit.
+	otherNote, err := v.ReadNote(ReadNoteParams{Path: "Notes/Tool Registry.md"})
+	if err != nil {
+		t.Fatalf("ReadNote Tool Registry: %v", err)
+	}
+	batchRes, err := v.BatchPatchNotes(BatchPatchParams{
+		Edits: []BatchPatchEdit{
+			{Path: "Notes/JSON-RPC.md", Mode: "append", Content: "nope\n", ExpectedHash: "badhash"},
+			{Path: "Notes/Tool Registry.md", Mode: "append", Content: "ok\n", ExpectedHash: otherNote.ContentHash},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BatchPatchNotes: %v", err)
+	}
+	if len(batchRes) != 2 || !strings.Contains(batchRes[0].Error, "hash mismatch") || batchRes[1].Error != "" || batchRes[1].ContentHash == "" {
+		t.Fatalf("unexpected batch expected_hash results: %+v", batchRes)
 	}
 }

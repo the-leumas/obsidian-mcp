@@ -15,9 +15,42 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.4.0"
-	ProtocolVersion = "2024-11-05"
+	ServerVersion   = "0.4.1"
+	ProtocolVersion = "2025-11-25"
 )
+
+var supportedProtocolVersions = []string{
+	"2024-11-05",
+	"2025-03-26",
+	"2025-06-18",
+	"2025-11-25",
+	"2026-07-28",
+}
+
+func negotiateProtocolVersion(requested string) string {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return ProtocolVersion
+	}
+	for _, v := range supportedProtocolVersions {
+		if v == req {
+			return v
+		}
+	}
+	if len(req) == len("2006-01-02") && req[4] == '-' && req[7] == '-' {
+		best := ""
+		for _, v := range supportedProtocolVersions {
+			if v <= req {
+				best = v
+			}
+		}
+		if best != "" {
+			return best
+		}
+		return supportedProtocolVersions[0]
+	}
+	return ProtocolVersion
+}
 
 // Original geometric knowledge-vault SVG icon (document + connected graph nodes),
 // avoiding third-party trademarked app logos.
@@ -79,9 +112,11 @@ type VaultEntry struct {
 
 // Server serves one or more Obsidian vaults over MCP stdio JSON-RPC 2.0.
 type Server struct {
-	vaults []VaultEntry
-	out    io.Writer
-	mu     sync.Mutex
+	vaults         []VaultEntry
+	vaultRefresher func() []VaultEntry
+	vaultMu        sync.RWMutex
+	out            io.Writer
+	mu             sync.Mutex
 }
 
 // NewServer creates a Server backed by a single Obsidian vault.
@@ -99,8 +134,7 @@ func NewServer(v *vault.Vault, out io.Writer) *Server {
 	}}, out)
 }
 
-// NewMultiServer creates a Server backed by one or more named Obsidian vaults.
-func NewMultiServer(vaults []VaultEntry, out io.Writer) *Server {
+func normalizeVaultEntries(vaults []VaultEntry) []VaultEntry {
 	copied := make([]VaultEntry, len(vaults))
 	copy(copied, vaults)
 	hasDefault := false
@@ -113,7 +147,42 @@ func NewMultiServer(vaults []VaultEntry, out io.Writer) *Server {
 	if !hasDefault && len(copied) > 0 {
 		copied[0].Default = true
 	}
-	return &Server{vaults: copied, out: out}
+	return copied
+}
+
+// NewMultiServer creates a Server backed by one or more named Obsidian vaults.
+func NewMultiServer(vaults []VaultEntry, out io.Writer) *Server {
+	return &Server{vaults: normalizeVaultEntries(vaults), out: out}
+}
+
+// SetVaultRefresher registers a callback invoked to refresh the live vault list
+// on list_vaults calls and whenever vault lookup misses (e.g. after a vault is
+// created, renamed, or opened in Obsidian).
+func (s *Server) SetVaultRefresher(fn func() []VaultEntry) {
+	s.vaultMu.Lock()
+	defer s.vaultMu.Unlock()
+	s.vaultRefresher = fn
+}
+
+func (s *Server) refreshVaults() []VaultEntry {
+	s.vaultMu.RLock()
+	fn := s.vaultRefresher
+	cur := s.vaults
+	s.vaultMu.RUnlock()
+	if fn == nil {
+		return cur
+	}
+	fresh := normalizeVaultEntries(fn())
+	s.vaultMu.Lock()
+	s.vaults = fresh
+	s.vaultMu.Unlock()
+	return fresh
+}
+
+func (s *Server) currentVaults() []VaultEntry {
+	s.vaultMu.RLock()
+	defer s.vaultMu.RUnlock()
+	return s.vaults
 }
 
 // Tools returns all MCP tool definitions with JSON Schemas and annotations.
@@ -701,11 +770,16 @@ func (s *Server) Serve(in io.Reader) error {
 func (s *Server) handle(req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &initParams)
+		negotiated := negotiateProtocolVersion(initParams.ProtocolVersion)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": ProtocolVersion,
+				"protocolVersion": negotiated,
 				"capabilities": map[string]any{
 					"tools":     map[string]any{"listChanged": false},
 					"resources": map[string]any{"subscribe": false, "listChanged": false},
@@ -799,28 +873,60 @@ func (s *Server) handle(req rpcRequest) rpcResponse {
 }
 
 func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
-	if len(s.vaults) == 0 {
-		return nil, fmt.Errorf("no vaults configured or discovered; pass --vault, --vaults, --default-vault, or --discover-root (or set OBSIDIAN_VAULT_PATH / OBSIDIAN_DEFAULT_VAULT)")
-	}
 	var target struct {
 		Vault string `json:"vault"`
 	}
 	_ = json.Unmarshal(rawArgs, &target)
 	q := strings.TrimSpace(target.Vault)
+
+	vaults := s.currentVaults()
+	if len(vaults) == 0 {
+		vaults = s.refreshVaults()
+	}
+	if v, err, found := lookupVault(vaults, q); found || err != nil {
+		if err == nil {
+			return v, nil
+		}
+		// Ambiguous or unknown: refresh once in case vaults were renamed/removed.
+		fresh := s.refreshVaults()
+		if v2, err2, found2 := lookupVault(fresh, q); found2 || err2 != nil {
+			return v2, err2
+		}
+		return nil, err
+	}
+	// Not found in cached list: refresh once in case a new vault was added or renamed.
+	fresh := s.refreshVaults()
+	if v2, err2, found2 := lookupVault(fresh, q); found2 || err2 != nil {
+		return v2, err2
+	}
+	if len(fresh) == 0 {
+		return nil, fmt.Errorf("no vaults configured or discovered; pass --vault, --vaults, --default-vault, or --discover-root (or set OBSIDIAN_VAULT_PATH / OBSIDIAN_DEFAULT_VAULT)")
+	}
+	names := make([]string, len(fresh))
+	for i, entry := range fresh {
+		names[i] = entry.Name
+	}
+	return nil, fmt.Errorf("unknown vault %q (available: %s)", q, strings.Join(names, ", "))
+}
+
+func lookupVault(vaults []VaultEntry, q string) (*vault.Vault, error, bool) {
+	if len(vaults) == 0 {
+		return nil, nil, false
+	}
 	if q == "" {
-		for _, entry := range s.vaults {
+		for _, entry := range vaults {
 			if entry.Default {
-				return entry.Vault, nil
+				return entry.Vault, nil, true
 			}
 		}
-		return s.vaults[0].Vault, nil
+		return vaults[0].Vault, nil, true
 	}
 	// An exact path is the unambiguous key: names are labels, and two vaults can
 	// share one. It always wins, so a caller that knows where it is going never
 	// has to disambiguate.
-	for _, entry := range s.vaults {
+	for _, entry := range vaults {
 		if entry.Path == q {
-			return entry.Vault, nil
+			return entry.Vault, nil, true
 		}
 	}
 
@@ -828,13 +934,13 @@ func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
 	// guess: first-match-wins would write to whichever vault happened to
 	// register first, which for two same-named vaults is arbitrary.
 	var matches []VaultEntry
-	for _, entry := range s.vaults {
+	for _, entry := range vaults {
 		if strings.EqualFold(entry.Name, q) {
 			matches = append(matches, entry)
 		}
 	}
 	if len(matches) == 1 {
-		return matches[0].Vault, nil
+		return matches[0].Vault, nil, true
 	}
 	if len(matches) > 1 {
 		qualified := make([]string, len(matches))
@@ -844,14 +950,9 @@ func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
 		return nil, fmt.Errorf(
 			"vault name %q is ambiguous: %d vaults share it (%s); target one by its full path, or ask the user which vault they mean",
 			q, len(matches), strings.Join(qualified, ", "),
-		)
+		), true
 	}
-
-	names := make([]string, len(s.vaults))
-	for i, entry := range s.vaults {
-		names[i] = entry.Name
-	}
-	return nil, fmt.Errorf("unknown vault %q (available: %s)", q, strings.Join(names, ", "))
+	return nil, nil, false
 }
 
 // ambiguousNameNote reports every label shared by more than one vault (in
@@ -897,13 +998,14 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 	}
 
 	if name == "list_vaults" {
+		vaults := s.refreshVaults()
 		result := map[string]any{
-			"count":  len(s.vaults),
-			"vaults": s.vaults,
+			"count":  len(vaults),
+			"vaults": vaults,
 		}
 		// Present only when two or more vaults share a label: the name alone cannot
 		// say which one was meant, so the caller is told to use the path or ask.
-		if note, ok := ambiguousNameNote(s.vaults); ok {
+		if note, ok := ambiguousNameNote(vaults); ok {
 			result["note"] = note
 		}
 		return encode(result, nil)

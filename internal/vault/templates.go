@@ -29,17 +29,23 @@ type TemplateInfo struct {
 
 // ListTemplatesResult is returned by ListTemplates.
 type ListTemplatesResult struct {
-	Folder    string         `json:"folder"`
-	Count     int            `json:"count"`
-	Templates []TemplateInfo `json:"templates"`
+	Folder        string         `json:"folder"`
+	DailyTemplate string         `json:"daily_template,omitempty"`
+	Count         int            `json:"count"`
+	Templates     []TemplateInfo `json:"templates"`
 }
 
 // ListTemplates lists Markdown templates in the configured (or specified)
 // templates folder along with any {{variable}} placeholders each contains.
 func (v *Vault) ListTemplates(p ListTemplatesParams) (ListTemplatesResult, error) {
-	folder := strings.TrimSpace(p.Folder)
+	explicitFolder := strings.TrimSpace(p.Folder)
+	folder := explicitFolder
 	if folder == "" {
-		folder = v.opts.TemplatesFolder
+		folder = v.effectiveTemplatesFolder()
+	}
+	dailyTpl := ""
+	if explicitFolder == "" {
+		_, _, dailyTpl = v.effectiveDailySettings()
 	}
 	startDir, normFolder, err := v.guard.ResolveFolder(folder)
 	if err != nil {
@@ -49,9 +55,10 @@ func (v *Vault) ListTemplates(p ListTemplatesParams) (ListTemplatesResult, error
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ListTemplatesResult{
-				Folder:    normFolder,
-				Count:     0,
-				Templates: []TemplateInfo{},
+				Folder:        normFolder,
+				DailyTemplate: dailyTpl,
+				Count:         0,
+				Templates:     []TemplateInfo{},
 			}, nil
 		}
 		return ListTemplatesResult{}, err
@@ -81,9 +88,10 @@ func (v *Vault) ListTemplates(p ListTemplatesParams) (ListTemplatesResult, error
 
 	sort.Slice(templates, func(i, j int) bool { return templates[i].Path < templates[j].Path })
 	return ListTemplatesResult{
-		Folder:    normFolder,
-		Count:     len(templates),
-		Templates: templates,
+		Folder:        normFolder,
+		DailyTemplate: dailyTpl,
+		Count:         len(templates),
+		Templates:     templates,
 	}, nil
 }
 
@@ -114,7 +122,7 @@ func (v *Vault) resolveTemplate(spec string) (absPath, normRel string, err error
 	if strings.Contains(spec, "/") || strings.Contains(spec, `\`) {
 		candidates = append(candidates, spec)
 	} else {
-		if tf := strings.TrimSpace(v.opts.TemplatesFolder); tf != "" {
+		if tf := v.effectiveTemplatesFolder(); tf != "" {
 			candidates = append(candidates, path.Join(filepath.ToSlash(tf), spec))
 		}
 		candidates = append(candidates, spec)

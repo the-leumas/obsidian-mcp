@@ -8,6 +8,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
 
 var (
@@ -24,10 +26,20 @@ var protectedDirs = map[string]bool{
 	".trash":    true,
 }
 
+var ignoreFileNames = [2]string{".agentignore", ".obsidianmcpignore"}
+
+type ignoreFileStamp struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
 // Guard enforces vault root confinement, symlink escape checks, protected
 // directory blocking, and .agentignore privacy rules.
 type Guard struct {
 	root           string
+	mu             sync.RWMutex
+	ignoreStamps   [2]ignoreFileStamp
 	ignorePatterns []string
 }
 
@@ -52,8 +64,7 @@ func NewGuard(vaultRoot string) (*Guard, error) {
 		return nil, fmt.Errorf("vault path is not a directory: %s", real)
 	}
 	g := &Guard{root: real}
-	g.loadIgnoreFile(".agentignore")
-	g.loadIgnoreFile(".obsidianmcpignore")
+	g.refreshIgnoreFiles()
 	return g, nil
 }
 
@@ -62,20 +73,63 @@ func (g *Guard) Root() string {
 	return g.root
 }
 
-func (g *Guard) loadIgnoreFile(name string) {
-	f, err := os.Open(filepath.Join(g.root, name))
+func (g *Guard) statIgnoreFiles() [2]ignoreFileStamp {
+	var stamps [2]ignoreFileStamp
+	for i, name := range ignoreFileNames {
+		if info, err := os.Stat(filepath.Join(g.root, name)); err == nil && !info.IsDir() {
+			stamps[i] = ignoreFileStamp{
+				exists:  true,
+				modTime: info.ModTime(),
+				size:    info.Size(),
+			}
+		}
+	}
+	return stamps
+}
+
+// refreshIgnoreFiles reloads .agentignore and .obsidianmcpignore only when
+// either file has been created, deleted, or modified since the last load.
+func (g *Guard) refreshIgnoreFiles() []string {
+	cur := g.statIgnoreFiles()
+
+	g.mu.RLock()
+	if cur == g.ignoreStamps {
+		pats := g.ignorePatterns
+		g.mu.RUnlock()
+		return pats
+	}
+	g.mu.RUnlock()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if cur == g.ignoreStamps {
+		return g.ignorePatterns
+	}
+	var pats []string
+	for _, name := range ignoreFileNames {
+		pats = append(pats, readIgnoreFile(filepath.Join(g.root, name))...)
+	}
+	g.ignoreStamps = cur
+	g.ignorePatterns = pats
+	return pats
+}
+
+func readIgnoreFile(fullPath string) []string {
+	f, err := os.Open(fullPath)
 	if err != nil {
-		return
+		return nil
 	}
 	defer f.Close()
+	var pats []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		g.ignorePatterns = append(g.ignorePatterns, filepath.ToSlash(line))
+		pats = append(pats, filepath.ToSlash(line))
 	}
+	return pats
 }
 
 // ResolveNote validates a vault-relative note path (appending .md if no extension
@@ -157,7 +211,7 @@ func (g *Guard) isProtected(relSlash string) bool {
 }
 
 func (g *Guard) isIgnored(relSlash string) bool {
-	for _, pat := range g.ignorePatterns {
+	for _, pat := range g.refreshIgnoreFiles() {
 		dirOnly := strings.HasSuffix(pat, "/")
 		trimmed := strings.TrimSuffix(pat, "/")
 		if trimmed == "" {

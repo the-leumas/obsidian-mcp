@@ -25,6 +25,7 @@ var (
 type Options struct {
 	DailyFolder     string // e.g. "Daily" or "" for vault root
 	DailyFormat     string // Go time layout, default "2006-01-02"
+	DailyTemplate   string // optional template path/name used when creating a new daily note
 	TemplatesFolder string // e.g. "Templates" (default "Templates")
 }
 
@@ -39,13 +40,47 @@ func New(vaultRoot string, opts Options) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(opts.DailyFormat) == "" {
-		opts.DailyFormat = "2006-01-02"
-	}
-	if strings.TrimSpace(opts.TemplatesFolder) == "" {
-		opts.TemplatesFolder = "Templates"
-	}
 	return &Vault{guard: g, opts: opts}, nil
+}
+
+// effectiveTemplatesFolder resolves the templates folder live on each call:
+// explicit Options override > .obsidian/templates.json > Templater > common
+// root folder fallback ("Templates", "templates", "_templates", "_Templates").
+func (v *Vault) effectiveTemplatesFolder() string {
+	if tf := strings.TrimSpace(v.opts.TemplatesFolder); tf != "" {
+		return tf
+	}
+	if detected := readObsidianVaultSettings(v.guard.Root()); detected.TemplatesFolder != "" {
+		return detected.TemplatesFolder
+	}
+	return detectCommonTemplatesFolder(v.guard.Root())
+}
+
+// effectiveDailySettings resolves daily note folder, Go date format, and daily
+// template live on each call: explicit Options override > .obsidian/daily-notes.json
+// > default format "2006-01-02".
+func (v *Vault) effectiveDailySettings() (folder, format, dailyTemplate string) {
+	detected := readObsidianVaultSettings(v.guard.Root())
+
+	folder = strings.TrimSpace(v.opts.DailyFolder)
+	if folder == "" {
+		folder = detected.DailyFolder
+	}
+
+	format = strings.TrimSpace(v.opts.DailyFormat)
+	if format == "" {
+		if detected.DailyFormat != "" {
+			format = detected.DailyFormat
+		} else {
+			format = "2006-01-02"
+		}
+	}
+
+	dailyTemplate = strings.TrimSpace(v.opts.DailyTemplate)
+	if dailyTemplate == "" {
+		dailyTemplate = detected.DailyTemplate
+	}
+	return folder, format, dailyTemplate
 }
 
 func (v *Vault) Guard() *Guard { return v.guard }
@@ -1551,18 +1586,22 @@ func (v *Vault) DailyAppend(p DailyAppendParams) (string, error) {
 		}
 		day = parsed
 	}
-	fileName := day.Format(v.opts.DailyFormat) + ".md"
+	dailyFolder, dailyFormat, autoTpl := v.effectiveDailySettings()
+	fileName := day.Format(dailyFormat) + ".md"
 	rel := fileName
-	if strings.TrimSpace(v.opts.DailyFolder) != "" {
-		rel = path.Join(filepath.ToSlash(strings.TrimSpace(v.opts.DailyFolder)), fileName)
+	if dailyFolder != "" {
+		rel = path.Join(filepath.ToSlash(dailyFolder), fileName)
 	}
 	absPath, normRel, err := v.guard.ResolveNote(rel, true, writeExts)
 	if err != nil {
 		return "", err
 	}
 	if _, err := os.Stat(absPath); errors.Is(err, os.ErrNotExist) {
-		if strings.TrimSpace(p.Template) != "" {
-			tplProps, tplBody, tErr := v.renderTemplate(p.Template, normRel, day, nil)
+		explicitTpl := strings.TrimSpace(p.Template)
+
+		createdFromTemplate := false
+		if explicitTpl != "" {
+			tplProps, tplBody, tErr := v.renderTemplate(explicitTpl, normRel, day, nil)
 			if tErr != nil {
 				return "", tErr
 			}
@@ -1576,8 +1615,24 @@ func (v *Vault) DailyAppend(p DailyAppendParams) (string, error) {
 			if err := os.WriteFile(absPath, []byte(rendered), 0o644); err != nil {
 				return "", err
 			}
-			// Now fall through to append under heading (or EOF) on the newly created daily note.
-		} else {
+			createdFromTemplate = true
+		} else if autoTpl != "" {
+			// Best-effort: if the vault's daily-notes.json points to a missing
+			// template file, fall back cleanly to the default header.
+			if tplProps, tplBody, tErr := v.renderTemplate(autoTpl, normRel, day, nil); tErr == nil {
+				if rendered, rErr := RenderNote(tplProps, tplBody); rErr == nil {
+					if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+						return "", err
+					}
+					if err := os.WriteFile(absPath, []byte(rendered), 0o644); err != nil {
+						return "", err
+					}
+					createdFromTemplate = true
+				}
+			}
+		}
+
+		if !createdFromTemplate {
 			initial := fmt.Sprintf("# %s\n\n", day.Format("2006-01-02"))
 			if strings.TrimSpace(p.Heading) != "" {
 				h := strings.TrimSpace(strings.TrimLeft(p.Heading, "#"))
