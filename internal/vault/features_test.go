@@ -371,3 +371,143 @@ func TestExpectedHashOptimisticConcurrency(t *testing.T) {
 		t.Fatalf("unexpected batch expected_hash results: %+v", batchRes)
 	}
 }
+
+func TestGraphDepthAndTraceLinkPath(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("A.md", "Links to [[B]].\n")
+	mustWrite("B.md", "Links to [[C]].\n")
+	mustWrite("C.md", "Links to [[D]].\n")
+	mustWrite("D.md", "Leaf node.\n")
+	mustWrite("Island.md", "Disconnected.\n")
+
+	v, err := New(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g2, err := v.GraphNeighborsWithDepth("A.md", 2)
+	if err != nil {
+		t.Fatalf("GraphNeighborsWithDepth: %v", err)
+	}
+	if g2.Depth != 2 || len(g2.SecondHopNeighbors) != 1 || g2.SecondHopNeighbors[0] != "C.md" {
+		t.Fatalf("expected 2-hop neighbor [C.md], got %+v", g2)
+	}
+
+	tr, err := v.TraceLinkPath(TraceLinkPathParams{From: "A", To: "D"})
+	if err != nil {
+		t.Fatalf("TraceLinkPath: %v", err)
+	}
+	if !tr.Found || tr.Hops != 3 || strings.Join(tr.Path, "->") != "A.md->B.md->C.md->D.md" {
+		t.Fatalf("unexpected trace result: %+v", tr)
+	}
+
+	// Directed reverse search D -> A should not find a path, while undirected should.
+	trRevDir, err := v.TraceLinkPath(TraceLinkPathParams{From: "D", To: "A", Directed: true})
+	if err != nil || trRevDir.Found {
+		t.Fatalf("expected directed D->A not found, got %+v err=%v", trRevDir, err)
+	}
+	trRevUndir, err := v.TraceLinkPath(TraceLinkPathParams{From: "D", To: "A", Directed: false})
+	if err != nil || !trRevUndir.Found || trRevUndir.Hops != 3 {
+		t.Fatalf("expected undirected D->A found in 3 hops, got %+v err=%v", trRevUndir, err)
+	}
+
+	trNone, err := v.TraceLinkPath(TraceLinkPathParams{From: "A", To: "Island"})
+	if err != nil || trNone.Found {
+		t.Fatalf("expected A->Island not found, got %+v err=%v", trNone, err)
+	}
+}
+
+func TestFindDuplicateNotes(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, body string) {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseText := "The Paragon MCP gateway connects local and remote coding agents to multiple upstream servers with structured permissions and zero runtime dependencies across every platform."
+	nearText := "The Paragon MCP gateway connects local and remote coding agents to multiple upstream servers with structured permissions and zero runtime dependencies across Linux and macOS."
+	diffText := "Sourdough bread requires flour, water, salt, and patience during bulk fermentation before baking in a preheated Dutch oven."
+
+	mustWrite("Notes/One.md", baseText)
+	mustWrite("Notes/OneCopy.md", "---\ntitle: Copy\n---\n"+baseText)
+	mustWrite("Notes/Near.md", nearText)
+	mustWrite("Notes/Bread.md", diffText)
+	mustWrite("Notes/Stub.md", "Too short.")
+
+	v, err := New(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := v.FindDuplicateNotes(FindDuplicatesParams{Threshold: 0.7})
+	if err != nil {
+		t.Fatalf("FindDuplicateNotes: %v", err)
+	}
+	if res.Count < 2 {
+		t.Fatalf("expected exact + near duplicate pairs, got %+v", res)
+	}
+	if res.Pairs[0].Kind != "exact" || res.Pairs[0].Similarity != 1.0 {
+		t.Fatalf("expected first pair to be exact duplicate, got %+v", res.Pairs[0])
+	}
+	foundNear := false
+	for _, p := range res.Pairs {
+		if p.Kind == "near" && (p.PathA == "Notes/Near.md" || p.PathB == "Notes/Near.md") {
+			foundNear = true
+		}
+		if p.PathA == "Notes/Bread.md" || p.PathB == "Notes/Bread.md" {
+			t.Fatalf("unrelated Bread.md should not be flagged as duplicate: %+v", p)
+		}
+	}
+	if !foundNear {
+		t.Fatalf("expected Near.md near-duplicate pair, got %+v", res.Pairs)
+	}
+}
+
+func TestCreateFolder(t *testing.T) {
+	v, err := New(t.TempDir(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := v.CreateFolder(CreateFolderParams{
+		Paths: []string{
+			"01_Projects/Novel/Characters/Main",
+			"02_Areas",
+			"03_Resources",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	if len(res.Created) != 3 || len(res.AlreadyExisted) != 0 {
+		t.Fatalf("unexpected CreateFolder result: %+v", res)
+	}
+
+	// Idempotent second call reports already_existed.
+	res2, err := v.CreateFolder(CreateFolderParams{Path: "02_Areas"})
+	if err != nil {
+		t.Fatalf("CreateFolder idempotent: %v", err)
+	}
+	if len(res2.Created) != 0 || len(res2.AlreadyExisted) != 1 || res2.AlreadyExisted[0] != "02_Areas" {
+		t.Fatalf("expected 02_Areas already_existed, got %+v", res2)
+	}
+
+	// Guardrail: protected directory rejected.
+	if _, err := v.CreateFolder(CreateFolderParams{Path: ".obsidian/hack"}); err == nil {
+		t.Fatalf("expected protected .obsidian folder creation to be rejected")
+	}
+}

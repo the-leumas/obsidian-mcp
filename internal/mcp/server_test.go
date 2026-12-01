@@ -60,8 +60,8 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 25 {
-		t.Fatalf("expected 25 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 28 {
+		t.Fatalf("expected 28 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	readOnlyCount := 0
@@ -70,8 +70,8 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 			readOnlyCount++
 		}
 	}
-	if readOnlyCount != 15 {
-		t.Fatalf("expected 15 readOnlyHint=true tools, got %d", readOnlyCount)
+	if readOnlyCount != 17 {
+		t.Fatalf("expected 17 readOnlyHint=true tools, got %d", readOnlyCount)
 	}
 
 	var readResp struct {

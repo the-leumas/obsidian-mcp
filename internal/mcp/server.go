@@ -15,7 +15,7 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.4.1"
+	ServerVersion   = "0.5.0"
 	ProtocolVersion = "2025-11-25"
 )
 
@@ -327,7 +327,7 @@ func Tools() []ToolDef {
 		},
 		{
 			Name:        "graph_neighbors",
-			Description: "Return 1-hop knowledge graph neighbors for a note: resolved outgoing wikilinks, incoming backlinks, and unresolved links.",
+			Description: "Return knowledge graph neighbors for a note: resolved outgoing wikilinks, incoming backlinks, unresolved links, and (with depth=2) 2-hop cluster neighbors.",
 			Annotations: ToolAnnotations{
 				Title:           "Graph neighbors",
 				ReadOnlyHint:    true,
@@ -338,9 +338,51 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"path":  map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"depth": map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "description": "Hop depth: 1 (default) for direct neighbors, 2 to also include 2-hop cluster neighbors."},
 				},
 				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "trace_link_path",
+			Description: "Find the shortest wikilink path connecting two notes in the vault.",
+			Annotations: ToolAnnotations{
+				Title:           "Trace link path",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"from":      map[string]any{"type": "string", "description": "Vault-relative path to the starting note."},
+					"to":        map[string]any{"type": "string", "description": "Vault-relative path to the destination note."},
+					"max_depth": map[string]any{"type": "integer", "minimum": 1, "maximum": 10, "description": "Maximum hops to search (default 6)."},
+					"directed":  map[string]any{"type": "boolean", "description": "Follow outgoing links only when true; follow both outgoing links and backlinks when false (default false)."},
+				},
+				"required": []string{"from", "to"},
+			},
+		},
+		{
+			Name:        "find_duplicate_notes",
+			Description: "Detect exact and near-duplicate Markdown notes across the vault or a folder using normalized body hashing and word-shingle similarity.",
+			Annotations: ToolAnnotations{
+				Title:           "Find duplicate notes",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder":    map[string]any{"type": "string", "description": "Optional vault-relative folder to scope duplicate detection."},
+					"threshold": map[string]any{"type": "number", "minimum": 0.3, "maximum": 1.0, "description": "Minimum Jaccard similarity (0.3–1.0, default 0.75)."},
+					"min_words": map[string]any{"type": "integer", "minimum": 1, "description": "Ignore short notes with fewer than this many words (default 15)."},
+					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum duplicate pairs to return (default 50)."},
+				},
 			},
 		},
 		{
@@ -530,6 +572,24 @@ func Tools() []ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"folder": map[string]any{"type": "string", "description": "Optional vault-relative template folder (defaults to configured templates folder, or 'Templates')."},
+				},
+			},
+		},
+		{
+			Name:        "create_folder",
+			Description: "Create one or more empty folders (and any missing parent folders) inside the vault, useful for scaffolding a folder layout without dummy notes.",
+			Annotations: ToolAnnotations{
+				Title:           "Create folder",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":  map[string]any{"type": "string", "description": "Single vault-relative folder path to create (e.g. 'Projects/Novel/Characters')."},
+					"paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 50, "description": "Multiple vault-relative folder paths to create in one call."},
 				},
 			},
 		},
@@ -1059,12 +1119,31 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		return encode(v.QueryTasks(args))
 	case "graph_neighbors":
 		var args struct {
-			Path string `json:"path"`
+			Path  string `json:"path"`
+			Depth int    `json:"depth"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		return encode(v.GraphNeighbors(args.Path))
+		return encode(v.GraphNeighborsWithDepth(args.Path, args.Depth))
+	case "trace_link_path":
+		var args vault.TraceLinkPathParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.TraceLinkPath(args))
+	case "find_duplicate_notes":
+		var args vault.FindDuplicatesParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.FindDuplicateNotes(args))
+	case "create_folder":
+		var args vault.CreateFolderParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.CreateFolder(args))
 	case "batch_read_notes":
 		var args vault.BatchReadParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {

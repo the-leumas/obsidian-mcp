@@ -758,10 +758,12 @@ func (v *Vault) QueryTasks(p QueryTasksParams) ([]TaskItem, error) {
 }
 
 type GraphNeighborsResult struct {
-	Path            string   `json:"path"`
-	OutgoingLinks   []string `json:"outgoing_links"`
-	Backlinks       []string `json:"backlinks"`
-	UnresolvedLinks []string `json:"unresolved_links"`
+	Path               string   `json:"path"`
+	Depth              int      `json:"depth,omitempty"`
+	OutgoingLinks      []string `json:"outgoing_links"`
+	Backlinks          []string `json:"backlinks"`
+	UnresolvedLinks    []string `json:"unresolved_links"`
+	SecondHopNeighbors []string `json:"second_hop_neighbors,omitempty"`
 }
 
 type noteIndex struct {

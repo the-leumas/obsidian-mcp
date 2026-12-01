@@ -18,26 +18,26 @@ This document collects proposed additions to the Obsidian MCP server, grouped by
 
 ### Knowledge graph exploration
 
-- `find_related_notes` — Find notes related through shared links, tags, or folder context.  — **NOT DONE**
-- `trace_link_path` — Find a connection between two notes.  — **NOT DONE**
-- `get_graph_cluster` — Retrieve a connected group of related notes.  — **NOT DONE**
-- `suggest_links` — Identify potentially relevant notes that are not linked yet.  — **NOT DONE**
+- `find_related_notes` — Find notes related through shared links, tags, or folder context.  — **DONE**
+- `trace_link_path` — Find a connection between two notes.  — **DONE**
+- `get_graph_cluster` — Retrieve a connected group of related notes.  — **CUT as standalone — covered by `graph_neighbors` with `depth=2`**
+- `suggest_links` — Identify potentially relevant notes that are not linked yet.  — **DONE — covered by `find_related_notes` with `exclude_linked=true`**
 
 ### Vault intelligence
 
-- `find_duplicate_notes` — Detect duplicate or near-duplicate content.  — **NOT DONE**
-- `find_stale_notes` — Find notes that have not been updated within a configurable period.  — **PARTLY — `list_notes` has `modified_before`, which finds stale notes by cutoff**
-- `summarize_folder` — Generate a structural summary of a folder.  — **NOT DONE**
-- `audit_vault` — Report broken links, empty notes, missing metadata, and other inconsistencies.  — **DONE — merged get_vault_stats + find_broken_links + find_orphan_notes**
+- `find_duplicate_notes` — Detect duplicate or near-duplicate content.  — **DONE**
+- `find_stale_notes` — Find notes that have not been updated within a configurable period.  — **DONE — covered by `list_notes` with `modified_before` + `sort_by="oldest"`**
+- `summarize_folder` — Generate a structural summary of a folder.  — **CUT — covered by `list_notes`, `list_tags`, `audit_vault`, and `vault_context` scoped by `folder`**
+- `audit_vault` — Report broken links, empty notes, missing metadata, and other inconsistencies.  — **DONE — merged get_vault_stats + find_broken_links + find_orphan_notes + unused attachments**
 
 ## 3. Editing and workflow improvements
 
 - `append_to_block` — Insert content under a specific heading or block.  — **DONE — `patch_note` mode `append_heading`**
 - `replace_block` — Replace a particular section safely.  — **DONE — `patch_note` mode `replace_heading`**
-- `create_folder` — Create a folder.  — **NOT DONE**
+- `create_folder` — Create a folder.  — **DONE — supports single `path` or batch `paths`**
 - `rename_tag` — Rename a tag across the vault.  — **DONE**
 - `batch_update_properties` — Update frontmatter across multiple notes.  — **DONE**
-- `archive_note` — Move a note into an archive folder while preserving links.  — **NOT DONE**
+- `archive_note` — Move a note into an archive folder while preserving links.  — **CUT — use `move_note` (`update_links=true` by default) + `update_properties`**
 
 ## 4. Architectural suggestion: `vault_context`
 
@@ -80,8 +80,6 @@ Beyond the list above, these landed and are tested:
 - **Mutations report their effect.** `patch_note` returns `replaced`, so a `replace_all` that hit three sites is distinguishable from one that hit one.
 - **Relevance-ranked search.** `search_vault` ranks before applying the limit, so a relevant note in a late-sorting folder is not silently dropped.
 
-## Remaining, in the order that pays
+## Remaining
 
-1. `find_related_notes` — shared links, shared tags, folder context. Highest value, and it composes with `graph_neighbors`.
-2. `find_stale_notes` as a first-class tool rather than a `list_notes` flag.
-3. `find_duplicate_notes` — near-duplicate content detection.
+All high-value items from this roadmap are now either shipped or deliberately cut in favor of existing composable tools (`list_notes`, `find_related_notes`, `move_note`, `graph_neighbors` with `depth=2`).

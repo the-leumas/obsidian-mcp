@@ -18,8 +18,10 @@ Standalone, zero-runtime-dependency Go MCP server for interacting with an Obsidi
 | `list_folders` | Folders holding notes, with note counts. |
 | `query_tasks` | Vault-wide checkbox tasks (`todo`, `done`, `all`) with exact `path` and 1-based `line`. |
 | `query_properties` | Filter notes by YAML frontmatter predicates (`eq`, `neq`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`, `missing`), sorted by time, name, or property. |
-| `graph_neighbors` | 1-hop neighbors: resolved outgoing links, backlinks, and unresolved links. |
+| `graph_neighbors` | Knowledge graph neighbors: resolved outgoing links, backlinks, unresolved links, and optional `depth=2` cluster neighbors. |
+| `trace_link_path` | Shortest wikilink path connecting two notes (undirected by default, or `directed=true`). |
 | `find_related_notes` | Discover related notes via 2-hop shared links/backlinks, IDF-weighted shared tags, folder proximity, and title/heading keywords, with explainable reasons. |
+| `find_duplicate_notes` | Detect exact and near-duplicate notes via normalized body hashing and word-shingle similarity. |
 | `list_attachments` | Non-Markdown files (images, PDFs, media) with reference counts; filter by `status` (`all`, `unused`, `used`), `query`, `folder`, `ext`, and optionally `include_refs`. |
 | `list_templates` | Markdown templates in the templates folder with detected `{{variable}}` placeholders. |
 | `batch_read_notes` | Up to 20 citable reads in one call, bounded per note. |
@@ -30,6 +32,7 @@ Standalone, zero-runtime-dependency Go MCP server for interacting with an Obsidi
 
 | Tool | Purpose |
 | :--- | :--- |
+| `create_folder` | Creates one or more nested empty folders inside the vault (idempotent, respects guardrails). |
 | `create_note` | Creates a note with optional frontmatter and optional `template` + `template_vars` (`overwrite: false` by default). |
 | `patch_note` | Targeted edits: `append`, `prepend`, `append_heading`, `replace_heading`, `replace_text`. Supports `expected_hash` optimistic concurrency; `replace_text` refuses an ambiguous match and names the lines. |
 | `batch_patch_notes` | Up to 50 independent `patch_note` specs in one call (each with optional `expected_hash`). One failure does not block the rest. |
