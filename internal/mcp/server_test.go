@@ -60,8 +60,8 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 21 {
-		t.Fatalf("expected 21 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 25 {
+		t.Fatalf("expected 25 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	readOnlyCount := 0
@@ -70,8 +70,8 @@ func TestMCPStdioHandshakeAndTools(t *testing.T) {
 			readOnlyCount++
 		}
 	}
-	if readOnlyCount != 11 {
-		t.Fatalf("expected 14 readOnlyHint=true tools, got %d", readOnlyCount)
+	if readOnlyCount != 15 {
+		t.Fatalf("expected 15 readOnlyHint=true tools, got %d", readOnlyCount)
 	}
 
 	var readResp struct {
@@ -255,5 +255,26 @@ func TestNoAmbiguityNoteWhenNamesAreUnique(t *testing.T) {
 	// Unique labels still resolve case-insensitively by name.
 	if _, err := srv.resolveVault([]byte(`{"vault":"soul_conduit"}`)); err != nil {
 		t.Fatalf("unique name should resolve case-insensitively: %v", err)
+	}
+	if strings.Contains(line, `\"default_vault\"`) {
+		t.Fatalf("list_vaults should not include redundant default_vault field: %s", line)
+	}
+}
+
+func TestAmbiguousNameNoteReportsAllDuplicateGroups(t *testing.T) {
+	note, ok := ambiguousNameNote([]VaultEntry{
+		{Name: "Soul_Conduit", Path: "/a/Soul_Conduit", Default: true},
+		{Name: "Soul_Conduit", Path: "/b/Soul_Conduit"},
+		{Name: "Soul_Conduit", Path: "/c/Soul_Conduit"},
+		{Name: "writing", Path: "/a/writing"},
+		{Name: "vault", Path: "/x/vault"},
+		{Name: "vault", Path: "/y/vault"},
+	})
+	if !ok {
+		t.Fatalf("expected ambiguity note")
+	}
+	wantPrefix := `3 vaults use the same name: "Soul_Conduit"; 2 vaults use the same name: "vault".`
+	if !strings.HasPrefix(note, wantPrefix) {
+		t.Fatalf("got note %q, want prefix %q", note, wantPrefix)
 	}
 }

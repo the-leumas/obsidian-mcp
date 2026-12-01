@@ -35,6 +35,7 @@ type startupConfig struct {
 	ObsidianConfig   bool
 	DailyFolder      string
 	DailyFormat      string
+	TemplatesFolder  string
 }
 
 func main() {
@@ -46,6 +47,7 @@ func main() {
 	useObsidianConfig := flag.Bool("obsidian-config", !envBool("OBSIDIAN_DISABLE_CONFIG_STATE"), "Read Obsidian's own vault registry (obsidian.json) first, so nested vaults and the open vault are both known. Set false to always use filesystem discovery")
 	dailyFolder := flag.String("daily-folder", os.Getenv("OBSIDIAN_DAILY_FOLDER"), "Optional vault-relative folder for daily notes (e.g. Daily)")
 	dailyFormat := flag.String("daily-format", os.Getenv("OBSIDIAN_DAILY_FORMAT"), "Optional Go date format for daily note filenames (default 2006-01-02)")
+	templatesFolder := flag.String("templates-folder", os.Getenv("OBSIDIAN_TEMPLATES_FOLDER"), "Optional vault-relative folder for Markdown templates (default Templates)")
 	showVersion := flag.Bool("version", false, "Print the server version and exit")
 	flag.Parse()
 
@@ -74,6 +76,7 @@ func main() {
 		ObsidianConfig:   *useObsidianConfig,
 		DailyFolder:      strings.TrimSpace(*dailyFolder),
 		DailyFormat:      strings.TrimSpace(*dailyFormat),
+		TemplatesFolder:  strings.TrimSpace(*templatesFolder),
 	}
 
 	entries, warnings := resolveStartupVaults(cfg)
@@ -152,8 +155,9 @@ func resolveStartupVaults(cfg startupConfig) ([]mcp.VaultEntry, []string) {
 	}
 
 	opts := vault.Options{
-		DailyFolder: cfg.DailyFolder,
-		DailyFormat: cfg.DailyFormat,
+		DailyFolder:     cfg.DailyFolder,
+		DailyFormat:     cfg.DailyFormat,
+		TemplatesFolder: cfg.TemplatesFolder,
 	}
 	entries, regWarnings := registerVaults(specs, opts, cfg.DefaultVault)
 	warnings = append(warnings, regWarnings...)

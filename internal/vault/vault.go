@@ -23,8 +23,9 @@ var (
 
 // Options configures optional vault conventions.
 type Options struct {
-	DailyFolder string // e.g. "Daily" or "" for vault root
-	DailyFormat string // Go time layout, default "2006-01-02"
+	DailyFolder     string // e.g. "Daily" or "" for vault root
+	DailyFormat     string // Go time layout, default "2006-01-02"
+	TemplatesFolder string // e.g. "Templates" (default "Templates")
 }
 
 // Vault provides guarded read/write operations on an Obsidian vault.
@@ -40,6 +41,9 @@ func New(vaultRoot string, opts Options) (*Vault, error) {
 	}
 	if strings.TrimSpace(opts.DailyFormat) == "" {
 		opts.DailyFormat = "2006-01-02"
+	}
+	if strings.TrimSpace(opts.TemplatesFolder) == "" {
+		opts.TemplatesFolder = "Templates"
 	}
 	return &Vault{guard: g, opts: opts}, nil
 }
@@ -633,10 +637,11 @@ func (v *Vault) ListFolders(folder string) ([]FolderSummary, error) {
 }
 
 type TaskItem struct {
-	Path    string `json:"path"`
-	Line    int    `json:"line"`
-	Checked bool   `json:"checked"`
-	Text    string `json:"text"`
+	Path        string `json:"path"`
+	Line        int    `json:"line"`
+	Checked     bool   `json:"checked"`
+	Text        string `json:"text"`
+	ContentHash string `json:"content_hash,omitempty"`
 }
 
 type QueryTasksParams struct {
@@ -862,14 +867,17 @@ type BrokenLink struct {
 // AuditResult reports vault shape and link health in one pass over the notes.
 // The counts answer "how healthy is this"; Detail answers "where exactly".
 type AuditResult struct {
-	NoteCount       int           `json:"note_count"`
-	FolderCount     int           `json:"folder_count"`
-	TagCount        int           `json:"tag_count"`
-	TotalLinks      int           `json:"total_links"`
-	BrokenLinkCount int           `json:"broken_link_count"`
-	OrphanCount     int           `json:"orphan_count"`
-	BrokenLinks     []BrokenLink  `json:"broken_links,omitempty"`
-	OrphanNotes     []NoteSummary `json:"orphan_notes,omitempty"`
+	NoteCount             int                 `json:"note_count"`
+	FolderCount           int                 `json:"folder_count"`
+	TagCount              int                 `json:"tag_count"`
+	TotalLinks            int                 `json:"total_links"`
+	BrokenLinkCount       int                 `json:"broken_link_count"`
+	OrphanCount           int                 `json:"orphan_count"`
+	AttachmentCount       int                 `json:"attachment_count"`
+	UnusedAttachmentCount int                 `json:"unused_attachment_count"`
+	BrokenLinks           []BrokenLink        `json:"broken_links,omitempty"`
+	OrphanNotes           []NoteSummary       `json:"orphan_notes,omitempty"`
+	UnusedAttachments     []AttachmentSummary `json:"unused_attachments,omitempty"`
 }
 
 // AuditVault walks the vault once and reports shape, link health, and orphans.
@@ -949,9 +957,24 @@ func (v *Vault) AuditVault(p AuditParams) (AuditResult, error) {
 	res.FolderCount = len(folders)
 	res.TagCount = len(tags)
 	sort.Slice(res.OrphanNotes, func(i, j int) bool { return res.OrphanNotes[i].Path < res.OrphanNotes[j].Path })
+
+	if attachments, aErr := v.scanAttachments(startDir); aErr == nil {
+		res.AttachmentCount = len(attachments)
+		for _, a := range attachments {
+			if a.RefCount == 0 {
+				res.UnusedAttachmentCount++
+				if p.Detail && len(res.UnusedAttachments) < p.Limit {
+					a.ReferencedBy = nil
+					res.UnusedAttachments = append(res.UnusedAttachments, a)
+				}
+			}
+		}
+	}
+
 	if !p.Detail {
 		res.BrokenLinks = nil
 		res.OrphanNotes = nil
+		res.UnusedAttachments = nil
 	}
 	return res, nil
 }
@@ -1170,10 +1193,12 @@ func (v *Vault) VaultContext(p VaultContextParams) (VaultContextResult, error) {
  * ------------------------------------------------------------------------- */
 
 type CreateNoteParams struct {
-	Path        string         `json:"path"`
-	Content     string         `json:"content,omitempty"`
-	Frontmatter map[string]any `json:"frontmatter,omitempty"`
-	Overwrite   bool           `json:"overwrite,omitempty"`
+	Path         string            `json:"path"`
+	Content      string            `json:"content,omitempty"`
+	Frontmatter  map[string]any    `json:"frontmatter,omitempty"`
+	Template     string            `json:"template,omitempty"`
+	TemplateVars map[string]string `json:"template_vars,omitempty"`
+	Overwrite    bool              `json:"overwrite,omitempty"`
 }
 
 func (v *Vault) CreateNote(p CreateNoteParams) (string, error) {
@@ -1186,7 +1211,35 @@ func (v *Vault) CreateNote(p CreateNoteParams) (string, error) {
 			return "", fmt.Errorf("note already exists: %s (pass overwrite=true to replace)", normRel)
 		}
 	}
-	rendered, err := RenderNote(p.Frontmatter, p.Content)
+
+	props := map[string]any{}
+	body := p.Content
+	if strings.TrimSpace(p.Template) != "" {
+		tplProps, tplBody, tErr := v.renderTemplate(p.Template, normRel, time.Now(), p.TemplateVars)
+		if tErr != nil {
+			return "", tErr
+		}
+		for k, val := range tplProps {
+			props[k] = val
+		}
+		if strings.TrimSpace(p.Content) != "" {
+			if tplBody != "" && !strings.HasSuffix(tplBody, "\n") {
+				tplBody += "\n"
+			}
+			body = tplBody + p.Content
+		} else {
+			body = tplBody
+		}
+	}
+	for k, val := range p.Frontmatter {
+		props[k] = val
+	}
+
+	var fm map[string]any
+	if len(props) > 0 {
+		fm = props
+	}
+	rendered, err := RenderNote(fm, body)
 	if err != nil {
 		return "", err
 	}
@@ -1203,17 +1256,19 @@ func (v *Vault) CreateNote(p CreateNoteParams) (string, error) {
 // occurrences changed: a replace_all that hit three sites and one that hit a
 // single site are indistinguishable from the file alone.
 type PatchResult struct {
-	Path     string `json:"path"`
-	Replaced int    `json:"replaced"`
+	Path        string `json:"path"`
+	Replaced    int    `json:"replaced"`
+	ContentHash string `json:"content_hash,omitempty"`
 }
 
 type PatchNoteParams struct {
-	Path       string `json:"path"`
-	Mode       string `json:"mode"` // "append" | "prepend" | "append_heading" | "replace_heading" | "replace_text"
-	Content    string `json:"content"`
-	Heading    string `json:"heading,omitempty"`
-	OldText    string `json:"old_text,omitempty"`
-	ReplaceAll bool   `json:"replace_all,omitempty"`
+	Path         string `json:"path"`
+	Mode         string `json:"mode"` // "append" | "prepend" | "append_heading" | "replace_heading" | "replace_text"
+	Content      string `json:"content"`
+	Heading      string `json:"heading,omitempty"`
+	OldText      string `json:"old_text,omitempty"`
+	ReplaceAll   bool   `json:"replace_all,omitempty"`
+	ExpectedHash string `json:"expected_hash,omitempty"`
 }
 
 func (v *Vault) PatchNote(p PatchNoteParams) (PatchResult, error) {
@@ -1223,6 +1278,9 @@ func (v *Vault) PatchNote(p PatchNoteParams) (PatchResult, error) {
 	}
 	rawBytes, err := os.ReadFile(absPath)
 	if err != nil {
+		return PatchResult{}, err
+	}
+	if err := checkExpectedHash(p.ExpectedHash, rawBytes); err != nil {
 		return PatchResult{}, err
 	}
 	props, body, hasFM := SplitFrontmatter(string(rawBytes))
@@ -1284,10 +1342,11 @@ func (v *Vault) PatchNote(p PatchNoteParams) (PatchResult, error) {
 	} else {
 		final = newBody
 	}
-	if err := os.WriteFile(absPath, []byte(final), 0o644); err != nil {
+	finalBytes := []byte(final)
+	if err := os.WriteFile(absPath, finalBytes, 0o644); err != nil {
 		return PatchResult{}, err
 	}
-	return PatchResult{Path: normRel, Replaced: replaced}, nil
+	return PatchResult{Path: normRel, Replaced: replaced, ContentHash: ContentHash(finalBytes)}, nil
 }
 
 // occurrenceLines lists the 1-based line numbers holding needle. A line with
@@ -1362,19 +1421,37 @@ func patchHeadingSection(body, targetHeading, content string, replace bool) (str
 }
 
 type UpdatePropertiesParams struct {
-	Path   string         `json:"path"`
-	Set    map[string]any `json:"set,omitempty"`
-	Remove []string       `json:"remove,omitempty"`
+	Path         string         `json:"path"`
+	Set          map[string]any `json:"set,omitempty"`
+	Remove       []string       `json:"remove,omitempty"`
+	ExpectedHash string         `json:"expected_hash,omitempty"`
+}
+
+type UpdatePropertiesResult struct {
+	Path        string         `json:"path"`
+	Frontmatter map[string]any `json:"frontmatter"`
+	ContentHash string         `json:"content_hash"`
 }
 
 func (v *Vault) UpdateProperties(p UpdatePropertiesParams) (map[string]any, error) {
-	absPath, _, err := v.guard.ResolveNote(p.Path, true, writeExts)
+	res, err := v.UpdatePropertiesWithHash(p)
 	if err != nil {
 		return nil, err
 	}
+	return res.Frontmatter, nil
+}
+
+func (v *Vault) UpdatePropertiesWithHash(p UpdatePropertiesParams) (UpdatePropertiesResult, error) {
+	absPath, normRel, err := v.guard.ResolveNote(p.Path, true, writeExts)
+	if err != nil {
+		return UpdatePropertiesResult{}, err
+	}
 	rawBytes, err := os.ReadFile(absPath)
 	if err != nil {
-		return nil, err
+		return UpdatePropertiesResult{}, err
+	}
+	if err := checkExpectedHash(p.ExpectedHash, rawBytes); err != nil {
+		return UpdatePropertiesResult{}, err
 	}
 	props, body, _ := SplitFrontmatter(string(rawBytes))
 	if props == nil {
@@ -1388,18 +1465,24 @@ func (v *Vault) UpdateProperties(p UpdatePropertiesParams) (map[string]any, erro
 	}
 	rendered, err := RenderNote(props, body)
 	if err != nil {
-		return nil, err
+		return UpdatePropertiesResult{}, err
 	}
-	if err := os.WriteFile(absPath, []byte(rendered), 0o644); err != nil {
-		return nil, err
+	outBytes := []byte(rendered)
+	if err := os.WriteFile(absPath, outBytes, 0o644); err != nil {
+		return UpdatePropertiesResult{}, err
 	}
-	return props, nil
+	return UpdatePropertiesResult{
+		Path:        normRel,
+		Frontmatter: props,
+		ContentHash: ContentHash(outBytes),
+	}, nil
 }
 
 type ToggleTaskParams struct {
-	Path    string `json:"path"`
-	Line    int    `json:"line"`
-	Checked *bool  `json:"checked,omitempty"`
+	Path         string `json:"path"`
+	Line         int    `json:"line"`
+	Checked      *bool  `json:"checked,omitempty"`
+	ExpectedHash string `json:"expected_hash,omitempty"`
 }
 
 func (v *Vault) ToggleTask(p ToggleTaskParams) (TaskItem, error) {
@@ -1412,6 +1495,9 @@ func (v *Vault) ToggleTask(p ToggleTaskParams) (TaskItem, error) {
 	}
 	rawBytes, err := os.ReadFile(absPath)
 	if err != nil {
+		return TaskItem{}, err
+	}
+	if err := checkExpectedHash(p.ExpectedHash, rawBytes); err != nil {
 		return TaskItem{}, err
 	}
 	lines := strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n")
@@ -1433,21 +1519,24 @@ func (v *Vault) ToggleTask(p ToggleTaskParams) (TaskItem, error) {
 		mark = "x"
 	}
 	lines[idx] = m[1] + mark + m[3] + m[4]
-	if err := os.WriteFile(absPath, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+	outBytes := []byte(strings.Join(lines, "\n"))
+	if err := os.WriteFile(absPath, outBytes, 0o644); err != nil {
 		return TaskItem{}, err
 	}
 	return TaskItem{
-		Path:    normRel,
-		Line:    p.Line,
-		Checked: nextChecked,
-		Text:    strings.TrimSpace(m[4]),
+		Path:        normRel,
+		Line:        p.Line,
+		Checked:     nextChecked,
+		Text:        strings.TrimSpace(m[4]),
+		ContentHash: ContentHash(outBytes),
 	}, nil
 }
 
 type DailyAppendParams struct {
-	Content string `json:"content"`
-	Date    string `json:"date,omitempty"` // YYYY-MM-DD; defaults to today
-	Heading string `json:"heading,omitempty"`
+	Content  string `json:"content"`
+	Date     string `json:"date,omitempty"` // YYYY-MM-DD; defaults to today
+	Heading  string `json:"heading,omitempty"`
+	Template string `json:"template,omitempty"`
 }
 
 func (v *Vault) DailyAppend(p DailyAppendParams) (string, error) {
@@ -1472,20 +1561,38 @@ func (v *Vault) DailyAppend(p DailyAppendParams) (string, error) {
 		return "", err
 	}
 	if _, err := os.Stat(absPath); errors.Is(err, os.ErrNotExist) {
-		initial := fmt.Sprintf("# %s\n\n", day.Format("2006-01-02"))
-		if strings.TrimSpace(p.Heading) != "" {
-			h := strings.TrimSpace(strings.TrimLeft(p.Heading, "#"))
-			initial += fmt.Sprintf("## %s\n%s\n", h, strings.TrimRight(p.Content, "\n"))
+		if strings.TrimSpace(p.Template) != "" {
+			tplProps, tplBody, tErr := v.renderTemplate(p.Template, normRel, day, nil)
+			if tErr != nil {
+				return "", tErr
+			}
+			rendered, rErr := RenderNote(tplProps, tplBody)
+			if rErr != nil {
+				return "", rErr
+			}
+			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(absPath, []byte(rendered), 0o644); err != nil {
+				return "", err
+			}
+			// Now fall through to append under heading (or EOF) on the newly created daily note.
 		} else {
-			initial += strings.TrimRight(p.Content, "\n") + "\n"
+			initial := fmt.Sprintf("# %s\n\n", day.Format("2006-01-02"))
+			if strings.TrimSpace(p.Heading) != "" {
+				h := strings.TrimSpace(strings.TrimLeft(p.Heading, "#"))
+				initial += fmt.Sprintf("## %s\n%s\n", h, strings.TrimRight(p.Content, "\n"))
+			} else {
+				initial += strings.TrimRight(p.Content, "\n") + "\n"
+			}
+			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(absPath, []byte(initial), 0o644); err != nil {
+				return "", err
+			}
+			return normRel, nil
 		}
-		if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(absPath, []byte(initial), 0o644); err != nil {
-			return "", err
-		}
-		return normRel, nil
 	}
 
 	if strings.TrimSpace(p.Heading) != "" {
@@ -1829,9 +1936,10 @@ type BatchPatchParams struct {
 // BatchPatchItem reports one edit's outcome: the note it touched, how many
 // occurrences changed, or why it did not happen.
 type BatchPatchItem struct {
-	Path     string `json:"path"`
-	Replaced int    `json:"replaced,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Path        string `json:"path"`
+	Replaced    int    `json:"replaced,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 func (v *Vault) BatchPatchNotes(p BatchPatchParams) ([]BatchPatchItem, error) {
@@ -1848,7 +1956,7 @@ func (v *Vault) BatchPatchNotes(p BatchPatchParams) ([]BatchPatchItem, error) {
 			out = append(out, BatchPatchItem{Path: edit.Path, Error: err.Error()})
 			continue
 		}
-		out = append(out, BatchPatchItem{Path: r.Path, Replaced: r.Replaced})
+		out = append(out, BatchPatchItem{Path: r.Path, Replaced: r.Replaced, ContentHash: r.ContentHash})
 	}
 	return out, nil
 }
@@ -1856,6 +1964,44 @@ func (v *Vault) BatchPatchNotes(p BatchPatchParams) ([]BatchPatchItem, error) {
 /* ------------------------------------------------------------------------- *
  * Helpers
  * ------------------------------------------------------------------------- */
+
+func checkExpectedHash(expected string, rawBytes []byte) error {
+	want := strings.TrimSpace(expected)
+	if want == "" {
+		return nil
+	}
+	got := ContentHash(rawBytes)
+	if !strings.EqualFold(want, got) {
+		return fmt.Errorf("hash mismatch: expected %s, got %s — note changed since it was read; re-read before retrying", want, got)
+	}
+	return nil
+}
+
+func (v *Vault) walkFiles(startDir string, fn func(absPath, relSlash string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(startDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(v.guard.Root(), p)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if v.guard.IsExcluded(relSlash) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if v.guard.IsExcluded(relSlash) {
+			return nil
+		}
+		return fn(p, relSlash, d)
+	})
+}
 
 func (v *Vault) walkMarkdown(startDir string, fn func(absPath, relSlash string, d fs.DirEntry) error) error {
 	return filepath.WalkDir(startDir, func(p string, d fs.DirEntry, walkErr error) error {

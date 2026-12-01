@@ -15,7 +15,7 @@ import (
 
 const (
 	ServerName      = "obsidian-mcp"
-	ServerVersion   = "0.3.2"
+	ServerVersion   = "0.4.0"
 	ProtocolVersion = "2024-11-05"
 )
 
@@ -318,8 +318,9 @@ func Tools() []ToolDef {
 								"mode":        map[string]any{"type": "string", "enum": []string{"append", "prepend", "append_heading", "replace_heading", "replace_text"}, "description": "Patch strategy."},
 								"content":     map[string]any{"type": "string", "description": "Text to insert or replace with."},
 								"heading":     map[string]any{"type": "string", "description": "Target heading text (required for append_heading and replace_heading)."},
-								"old_text":    map[string]any{"type": "string", "description": "Exact existing text to replace (required for replace_text)."},
-								"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences in replace_text mode (default false)."},
+								"old_text":      map[string]any{"type": "string", "description": "Exact existing text to replace (required for replace_text)."},
+								"replace_all":   map[string]any{"type": "boolean", "description": "Replace all occurrences in replace_text mode (default false)."},
+								"expected_hash": map[string]any{"type": "string", "description": "Optional content_hash from read_note or search_vault. Rejects the write if the note changed since it was read."},
 							},
 							"required": []string{"path", "mode", "content"},
 						},
@@ -330,7 +331,7 @@ func Tools() []ToolDef {
 		},
 		{
 			Name:        "audit_vault",
-			Description: "Audit the vault in one pass: note, folder, tag, link, broken-link, and orphan counts. With detail=true, also return the broken links and orphan notes (bounded by limit).",
+			Description: "Audit the vault in one pass: note, folder, tag, link, broken-link, orphan, attachment, and unused-attachment counts. With detail=true, also return the broken links, orphan notes, and unused attachments (bounded by limit).",
 			Annotations: ToolAnnotations{
 				Title:           "Audit vault",
 				ReadOnlyHint:    true,
@@ -342,8 +343,8 @@ func Tools() []ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"folder": map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the audit."},
-					"detail": map[string]any{"type": "boolean", "description": "Include the broken-link and orphan lists, not just their counts (default false)."},
-					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum broken links and orphan notes to return when detail=true (default 100)."},
+					"detail": map[string]any{"type": "boolean", "description": "Include the broken-link, orphan, and unused-attachment lists, not just their counts (default false)."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum broken links, orphan notes, and unused attachments to return when detail=true (default 100)."},
 				},
 			},
 		},
@@ -369,8 +370,103 @@ func Tools() []ToolDef {
 			},
 		},
 		{
+			Name:        "query_properties",
+			Description: "Query Markdown notes by YAML frontmatter properties (eq, neq, contains, gt, gte, lt, lte, exists, missing), optionally scoped by folder or tag.",
+			Annotations: ToolAnnotations{
+				Title:           "Query note properties",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"where": map[string]any{
+						"type":        "array",
+						"description": "Filter predicates (all must match). Omit to list all notes with frontmatter.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"key":   map[string]any{"type": "string", "description": "Frontmatter property key."},
+								"op":    map[string]any{"type": "string", "enum": []string{"eq", "neq", "contains", "gt", "gte", "lt", "lte", "exists", "missing"}, "description": "Comparison operator (default 'eq')."},
+								"value": map[string]any{"description": "Comparison value (string, number, boolean). Omitted for 'exists' and 'missing'."},
+							},
+							"required": []string{"key"},
+						},
+					},
+					"folder":  map[string]any{"type": "string", "description": "Optional vault-relative folder."},
+					"tag":     map[string]any{"type": "string", "description": "Optional tag filter (with or without leading #)."},
+					"select":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of frontmatter keys to include in each result (defaults to all keys)."},
+					"sort_by": map[string]any{"type": "string", "description": "Sort order: 'modified' (default), 'oldest', 'name', or 'property:<key>'."},
+					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum notes to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "find_related_notes",
+			Description: "Find notes related to a given note via shared outgoing links, shared backlinks, rare shared tags, folder proximity, and title/heading keywords, with explainable match reasons.",
+			Annotations: ToolAnnotations{
+				Title:           "Find related notes",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":           map[string]any{"type": "string", "description": "Vault-relative path of the source note."},
+					"folder":         map[string]any{"type": "string", "description": "Optional vault-relative folder to restrict candidates."},
+					"exclude_linked": map[string]any{"type": "boolean", "description": "Exclude notes already directly linked (1-hop outgoing or backlink). Useful for discovering missing links (default false)."},
+					"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum related notes to return (default 10)."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "list_attachments",
+			Description: "List non-Markdown attachment files (images, PDFs, media, etc.) in the vault with reference counts. Filter by status ('all', 'unused', 'used') and optionally include the notes referencing each attachment.",
+			Annotations: ToolAnnotations{
+				Title:           "List attachments",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status":       map[string]any{"type": "string", "enum": []string{"all", "unused", "used"}, "description": "Filter by reference status: 'all' (default), 'unused' (0 references), or 'used' (1+ references)."},
+					"include_refs": map[string]any{"type": "boolean", "description": "Include the list of notes that embed or link to each attachment (default false)."},
+					"query":        map[string]any{"type": "string", "description": "Optional case-insensitive substring filter on attachment path or filename."},
+					"folder":       map[string]any{"type": "string", "description": "Optional vault-relative folder to scope the scan."},
+					"ext":          map[string]any{"type": "string", "description": "Optional file extension filter (e.g. 'png', 'pdf'; leading dot optional)."},
+					"sort_by":      map[string]any{"type": "string", "enum": []string{"path", "size", "modified", "refs"}, "description": "Sort order (default 'path')."},
+					"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum attachments to return (default 100)."},
+				},
+			},
+		},
+		{
+			Name:        "list_templates",
+			Description: "List Markdown templates in the vault's templates folder along with any {{variable}} placeholders they contain.",
+			Annotations: ToolAnnotations{
+				Title:           "List templates",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"folder": map[string]any{"type": "string", "description": "Optional vault-relative template folder (defaults to configured templates folder, or 'Templates')."},
+				},
+			},
+		},
+		{
 			Name:        "create_note",
-			Description: "Create a new Markdown note in the vault with optional YAML frontmatter. Refuses to overwrite existing notes unless overwrite=true.",
+			Description: "Create a new Markdown note in the vault with optional YAML frontmatter and optional template rendering. Refuses to overwrite existing notes unless overwrite=true.",
 			Annotations: ToolAnnotations{
 				Title:           "Create note",
 				ReadOnlyHint:    false,
@@ -381,10 +477,12 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":        map[string]any{"type": "string", "description": "Vault-relative path for the new note."},
-					"content":     map[string]any{"type": "string", "description": "Markdown body content."},
-					"frontmatter": map[string]any{"type": "object", "description": "Optional YAML frontmatter key/value map."},
-					"overwrite":   map[string]any{"type": "boolean", "description": "Allow replacing an existing note (default false)."},
+					"path":          map[string]any{"type": "string", "description": "Vault-relative path for the new note."},
+					"content":       map[string]any{"type": "string", "description": "Markdown body content (appended below template body if template is set)."},
+					"frontmatter":   map[string]any{"type": "object", "description": "Optional YAML frontmatter key/value map (merges over template frontmatter if template is set)."},
+					"template":      map[string]any{"type": "string", "description": "Optional template name (from list_templates) or vault-relative path."},
+					"template_vars": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional {{key}} substitutions for the template (built-ins: title, date, time)."},
+					"overwrite":     map[string]any{"type": "boolean", "description": "Allow replacing an existing note (default false)."},
 				},
 				"required": []string{"path"},
 			},
@@ -402,12 +500,13 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":        map[string]any{"type": "string", "description": "Vault-relative path to the note."},
-					"mode":        map[string]any{"type": "string", "enum": []string{"append", "prepend", "append_heading", "replace_heading", "replace_text"}, "description": "Patch strategy."},
-					"content":     map[string]any{"type": "string", "description": "Text to insert or replace with."},
-					"heading":     map[string]any{"type": "string", "description": "Target heading text (required for append_heading and replace_heading)."},
-					"old_text":    map[string]any{"type": "string", "description": "Exact existing text to replace (required for replace_text)."},
-					"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences in replace_text mode (default false)."},
+					"path":          map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"mode":          map[string]any{"type": "string", "enum": []string{"append", "prepend", "append_heading", "replace_heading", "replace_text"}, "description": "Patch strategy."},
+					"content":       map[string]any{"type": "string", "description": "Text to insert or replace with."},
+					"heading":       map[string]any{"type": "string", "description": "Target heading text (required for append_heading and replace_heading)."},
+					"old_text":      map[string]any{"type": "string", "description": "Exact existing text to replace (required for replace_text)."},
+					"replace_all":   map[string]any{"type": "boolean", "description": "Replace all occurrences in replace_text mode (default false)."},
+					"expected_hash": map[string]any{"type": "string", "description": "Optional content_hash from read_note or search_vault. Rejects the write if the note changed since it was read."},
 				},
 				"required": []string{"path", "mode", "content"},
 			},
@@ -425,9 +524,10 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":   map[string]any{"type": "string", "description": "Vault-relative path to the note."},
-					"set":    map[string]any{"type": "object", "description": "Frontmatter keys and values to set or overwrite."},
-					"remove": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Frontmatter keys to delete."},
+					"path":          map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"set":           map[string]any{"type": "object", "description": "Frontmatter keys and values to set or overwrite."},
+					"remove":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Frontmatter keys to delete."},
+					"expected_hash": map[string]any{"type": "string", "description": "Optional content_hash from read_note or search_vault. Rejects the write if the note changed since it was read."},
 				},
 				"required": []string{"path"},
 			},
@@ -445,16 +545,17 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":    map[string]any{"type": "string", "description": "Vault-relative path to the note."},
-					"line":    map[string]any{"type": "integer", "minimum": 1, "description": "1-based line number of the task."},
-					"checked": map[string]any{"type": "boolean", "description": "Optional explicit target state; omit to toggle."},
+					"path":          map[string]any{"type": "string", "description": "Vault-relative path to the note."},
+					"line":          map[string]any{"type": "integer", "minimum": 1, "description": "1-based line number of the task."},
+					"checked":       map[string]any{"type": "boolean", "description": "Optional explicit target state; omit to toggle."},
+					"expected_hash": map[string]any{"type": "string", "description": "Optional content_hash from read_note or search_vault. Rejects the write if the note changed since it was read."},
 				},
 				"required": []string{"path", "line"},
 			},
 		},
 		{
 			Name:        "daily_append",
-			Description: "Append text or a task to today's (or a specified date's) daily note, creating the note or heading if needed.",
+			Description: "Append text or a task to today's (or a specified date's) daily note, creating the note (optionally from a template) or heading if needed.",
 			Annotations: ToolAnnotations{
 				Title:           "Append to daily note",
 				ReadOnlyHint:    false,
@@ -465,9 +566,10 @@ func Tools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"content": map[string]any{"type": "string", "description": "Markdown line or block to append."},
-					"date":    map[string]any{"type": "string", "description": "Optional date in YYYY-MM-DD format (defaults to today)."},
-					"heading": map[string]any{"type": "string", "description": "Optional heading under which to append."},
+					"content":  map[string]any{"type": "string", "description": "Markdown line or block to append."},
+					"date":     map[string]any{"type": "string", "description": "Optional date in YYYY-MM-DD format (defaults to today)."},
+					"heading":  map[string]any{"type": "string", "description": "Optional heading under which to append."},
+					"template": map[string]any{"type": "string", "description": "Optional template name or path to use only when creating a new daily note."},
 				},
 				"required": []string{"content"},
 			},
@@ -605,8 +707,10 @@ func (s *Server) handle(req rpcRequest) rpcResponse {
 			Result: map[string]any{
 				"protocolVersion": ProtocolVersion,
 				"capabilities": map[string]any{
-					"tools": map[string]any{"listChanged": false},
+					"tools":     map[string]any{"listChanged": false},
+					"resources": map[string]any{"subscribe": false, "listChanged": false},
 				},
+				"instructions": ServerInstructions(),
 				"serverInfo": map[string]any{
 					"name":    ServerName,
 					"version": ServerVersion,
@@ -622,6 +726,42 @@ func (s *Server) handle(req rpcRequest) rpcResponse {
 		}
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+	case "resources/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"resources": Resources()},
+		}
+	case "resources/templates/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"resourceTemplates": []any{}},
+		}
+	case "resources/read":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.URI) == "" {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32602, Message: "invalid resources/read params: uri is required"},
+			}
+		}
+		content, err := ReadResource(p.URI)
+		if err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32002, Message: err.Error()},
+			}
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"contents": []ResourceContent{content}},
+		}
 	case "tools/list":
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -714,22 +854,31 @@ func (s *Server) resolveVault(rawArgs json.RawMessage) (*vault.Vault, error) {
 	return nil, fmt.Errorf("unknown vault %q (available: %s)", q, strings.Join(names, ", "))
 }
 
-// ambiguousNameNote reports the first label shared by more than one vault. It
-// is computed from the live vault list so it can never drift out of sync.
+// ambiguousNameNote reports every label shared by more than one vault (in
+// first-seen order). It is computed from the live vault list so it can never
+// drift out of sync.
 func ambiguousNameNote(vaults []VaultEntry) (string, bool) {
 	counts := make(map[string]int, len(vaults))
 	for _, entry := range vaults {
 		counts[strings.ToLower(entry.Name)]++
 	}
+	seen := make(map[string]bool, len(counts))
+	var parts []string
 	for _, entry := range vaults {
-		if n := counts[strings.ToLower(entry.Name)]; n > 1 {
-			return fmt.Sprintf(
-				"%d vaults are both named %s; names are ambiguous, so target one by its full path or ask the user which vault they mean",
-				n, entry.Name,
-			), true
+		key := strings.ToLower(entry.Name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if n := counts[key]; n > 1 {
+			parts = append(parts, fmt.Sprintf(`%d vaults use the same name: %q`, n, entry.Name))
 		}
 	}
-	return "", false
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, "; ") +
+		". Names are ambiguous, so target one by its full path or ask the user which vault they mean, especially if you are not working from within a dedicated vault environment.", true
 }
 
 func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
@@ -748,20 +897,12 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 	}
 
 	if name == "list_vaults" {
-		defaultName := ""
-		for _, entry := range s.vaults {
-			if entry.Default {
-				defaultName = entry.Name
-				break
-			}
-		}
 		result := map[string]any{
-			"default_vault": defaultName,
-			"count":         len(s.vaults),
-			"vaults":        s.vaults,
+			"count":  len(s.vaults),
+			"vaults": s.vaults,
 		}
-		// Present only when two vaults share a label: the name alone cannot say
-		// which one was meant, so the caller is told to use the path or ask.
+		// Present only when two or more vaults share a label: the name alone cannot
+		// say which one was meant, so the caller is told to use the path or ask.
 		if note, ok := ambiguousNameNote(s.vaults); ok {
 			result["note"] = note
 		}
@@ -840,6 +981,30 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 			return "invalid arguments: " + err.Error(), true
 		}
 		return encode(v.VaultContext(args))
+	case "query_properties":
+		var args vault.QueryPropertiesParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.QueryProperties(args))
+	case "find_related_notes":
+		var args vault.FindRelatedParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.FindRelatedNotes(args))
+	case "list_attachments":
+		var args vault.ListAttachmentsParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.ListAttachments(args))
+	case "list_templates":
+		var args vault.ListTemplatesParams
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		return encode(v.ListTemplates(args))
 	case "create_note":
 		var args vault.CreateNoteParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -864,8 +1029,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		props, err := v.UpdateProperties(args)
-		return encode(map[string]any{"path": args.Path, "frontmatter": props}, err)
+		return encode(v.UpdatePropertiesWithHash(args))
 	case "toggle_task":
 		var args vault.ToggleTaskParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
