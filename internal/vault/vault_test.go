@@ -239,11 +239,13 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("heading section read: %v", err)
 	}
-	// Body is line-numbered, and the range says where it came from.
-	if sec.Body != " 3 | ## Details\n 4 | Line A\n 5 | " {
+	// Body is line-numbered, and the range says where it came from. Numbers are
+	// file-relative: this note's five-line frontmatter pushes `## Details` from
+	// body line 3 to file line 8.
+	if sec.Body != " 8 | ## Details\n 9 | Line A\n10 | " {
 		t.Fatalf("unexpected section body: %q", sec.Body)
 	}
-	if sec.StartLine != 3 || sec.EndLine != 5 || sec.TotalLines != 7 {
+	if sec.StartLine != 8 || sec.EndLine != 10 || sec.TotalLines != 12 {
 		t.Fatalf("unexpected section range: %d..%d of %d", sec.StartLine, sec.EndLine, sec.TotalLines)
 	}
 	if _, err := v.ReadNote(ReadNoteParams{Path: "Sub/Target.md", Heading: "DoesNotExist"}); err == nil {
@@ -281,7 +283,8 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 		t.Fatalf("outline read: %v", err)
 	}
 	// Fenced code is not prose, so a heading inside a fence is not an outline entry.
-	if !strings.Contains(outline.Body, "1 | # Top") || !strings.Contains(outline.Body, "5 | ## RealSection") {
+	// Numbers are file-relative, so the three-line frontmatter shifts both headings.
+	if !strings.Contains(outline.Body, "4 | # Top") || !strings.Contains(outline.Body, "8 | ## RealSection") {
 		t.Fatalf("unexpected outline: %q", outline.Body)
 	}
 	if strings.Contains(outline.Body, "NotAHeading") {
@@ -356,3 +359,139 @@ func TestGraphDeduplicationHeadingReadAndListings(t *testing.T) {
 
 // boolPtr lets a test set an optional *bool without a throwaway variable.
 func boolPtr(b bool) *bool { return &b }
+
+// read_note's line numbers must be file-relative, because query_tasks and
+// toggle_task both index the raw file. A body-relative read_note hands back
+// numbers that cannot be used to locate anything: the caller reads "line 4",
+// asks for line 4, and gets a different line — or an error about a line that
+// is frontmatter.
+func TestReadNoteLineNumbersAreFileRelative(t *testing.T) {
+	root := t.TempDir()
+	v, err := New(root, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.CreateNote(CreateNoteParams{
+		Path:        "Tasks.md",
+		Frontmatter: map[string]any{"tags": []string{"task"}},
+		Content:     "# Tasks\n\n- [ ] first\n- [ ] second\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ground truth from the file itself: the frontmatter is four lines, so
+	// "- [ ] first" is file line 5.
+	want := 7
+	if got := fileLineOf(t, root, "Tasks.md", "- [ ] first"); got != want {
+		t.Fatalf("test setup wrong: expected '- [ ] first' on file line %d, got %d", want, got)
+	}
+
+	// query_tasks reports file line 5 — the canonical number.
+	tasks, err := v.QueryTasks(QueryTasksParams{Status: "all"})
+	if err != nil {
+		t.Fatalf("QueryTasks: %v", err)
+	}
+	if len(tasks) != 2 || tasks[0].Line != 7 || tasks[0].Text != "first" {
+		t.Fatalf("expected query_tasks to report file line 7 for 'first', got %+v", tasks)
+	}
+
+	// read_note must agree: reading line 5 returns that task.
+	read, err := v.ReadNote(ReadNoteParams{Path: "Tasks.md", StartLine: 7, EndLine: 7})
+	if err != nil {
+		t.Fatalf("ReadNote: %v", err)
+	}
+	if !strings.Contains(read.Body, "- [ ] first") {
+		t.Fatalf("read_note line 5 should be the first task, got %q", read.Body)
+	}
+	if read.TotalLines != 8 {
+		t.Fatalf("total_lines should count the whole file (8), got %d", read.TotalLines)
+	}
+
+	// The number read_note returns must be usable by toggle_task. Before the fix
+	// this round-trip failed: read_note said line 3, toggle_task read line 3 of
+	// the file (frontmatter) and reported "not a markdown checkbox task".
+	if _, err := v.ToggleTask(ToggleTaskParams{Path: "Tasks.md", Line: 7}); err != nil {
+		t.Fatalf("toggle_task on the line read_note reported: %v", err)
+	}
+	after, err := v.QueryTasks(QueryTasksParams{Status: "all"})
+	if err != nil {
+		t.Fatalf("QueryTasks after toggle: %v", err)
+	}
+	if !after[0].Checked {
+		t.Fatal("expected the first task to be checked after toggling its file line")
+	}
+
+	// Every tool that reports a line number must agree with that same ground
+	// truth, or a number from one tool is meaningless in another.
+	found := -1
+	hits, err := v.SearchVault(SearchParams{Query: "first"})
+	if err != nil {
+		t.Fatalf("SearchVault: %v", err)
+	}
+	for _, h := range hits {
+		if h.Path == "Tasks.md" && strings.Contains(h.Snippet, "first") {
+			found = h.Line
+		}
+	}
+	if found != want {
+		t.Fatalf("search_vault reported line %d, expected the ground-truth %d", found, want)
+	}
+	snippets := true
+	ctx, err := v.VaultContext(VaultContextParams{Topic: "first", IncludeSnippets: &snippets})
+	if err != nil {
+		t.Fatalf("VaultContext: %v", err)
+	}
+	for _, m := range ctx.Matches {
+		for _, s := range m.Snippets {
+			if m.Path == "Tasks.md" && strings.Contains(s.Snippet, "first") && s.Line != want {
+				t.Fatalf("vault_context reported line %d, expected %d", s.Line, want)
+			}
+		}
+	}
+
+	// Frontmatter lines are addressable by their real file numbers, and asking
+	// past the end reports the file's length, not the body's.
+	fm, err := v.ReadNote(ReadNoteParams{Path: "Tasks.md", StartLine: 1, EndLine: 2})
+	if err != nil {
+		t.Fatalf("ReadNote frontmatter range: %v", err)
+	}
+	if !strings.Contains(fm.Body, "tags:") {
+		t.Fatalf("reading file lines 1-2 should show frontmatter, got %q", fm.Body)
+	}
+	if fm.StartLine != 1 || fm.EndLine != 2 {
+		t.Fatalf("frontmatter range should be reported as asked (1..2), got %d..%d", fm.StartLine, fm.EndLine)
+	}
+	// A range that straddles the boundary shows the body half, not the frontmatter.
+	straddle, err := v.ReadNote(ReadNoteParams{Path: "Tasks.md", StartLine: 3, EndLine: 7})
+	if err != nil {
+		t.Fatalf("ReadNote straddling range: %v", err)
+	}
+	if !strings.Contains(straddle.Body, "# Tasks") || strings.Contains(straddle.Body, "tags:") {
+		t.Fatalf("a straddling range should show the body, got %q", straddle.Body)
+	}
+	if straddle.StartLine != 5 || straddle.EndLine != 7 {
+		t.Fatalf("straddling range should be reported 5..7, got %d..%d", straddle.StartLine, straddle.EndLine)
+	}
+	if _, err := v.ReadNote(ReadNoteParams{Path: "Tasks.md", StartLine: 99, EndLine: 99}); err == nil {
+		t.Fatal("expected an out-of-range error")
+	} else if !strings.Contains(err.Error(), "8 lines") {
+		t.Fatalf("out-of-range error should report the file's line count, got %v", err)
+	}
+}
+
+// fileLineOf finds the 1-based file line holding needle, for tests that need
+// ground truth from the file itself rather than from the reader under test.
+func fileLineOf(t *testing.T, root, rel, needle string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatalf("read %s: %v", rel, err)
+	}
+	for i, line := range strings.Split(string(data), "\n") {
+		if strings.Contains(line, needle) {
+			return i + 1
+		}
+	}
+	t.Fatalf("needle %q not found in %s", needle, rel)
+	return 0
+}

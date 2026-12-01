@@ -263,7 +263,12 @@ func (v *Vault) readNote(p ReadNoteParams) (NoteResult, error) {
 	links := ExtractWikiLinks(body)
 	tags := ExtractTags(props, body)
 
+	// Line numbers are file-relative, so they match query_tasks, toggle_task,
+	// and the rendered body itself. The frontmatter occupies the first `offset`
+	// lines, so a caller's file line N is body index N-1-offset.
+	fileLines := splitLines(raw)
 	lines := splitLines(body)
+	offset := len(fileLines) - len(lines)
 	startIdx, endIdx := 0, len(lines)
 
 	if want := strings.TrimSpace(strings.TrimLeft(p.Heading, "#")); want != "" {
@@ -274,15 +279,20 @@ func (v *Vault) readNote(p ReadNoteParams) (NoteResult, error) {
 		startIdx, endIdx = s, e
 	}
 	if p.StartLine > 0 {
-		if p.StartLine-1 > startIdx {
-			startIdx = p.StartLine - 1
+		if want := p.StartLine - 1 - offset; want > startIdx {
+			startIdx = want
 		}
 		if startIdx >= len(lines) {
-			return NoteResult{}, fmt.Errorf("line %d is past the end of %s (%d lines)", p.StartLine, normRel, len(lines))
+			return NoteResult{}, fmt.Errorf("line %d is past the end of %s (%d lines)", p.StartLine, normRel, len(fileLines))
 		}
 	}
-	if p.EndLine > 0 && p.EndLine < endIdx {
-		endIdx = p.EndLine
+	if p.EndLine > 0 {
+		if want := p.EndLine - offset; want < endIdx {
+			if want < 0 {
+				want = 0
+			}
+			endIdx = want
+		}
 	}
 	if endIdx > len(lines) {
 		endIdx = len(lines)
@@ -294,18 +304,37 @@ func (v *Vault) readNote(p ReadNoteParams) (NoteResult, error) {
 	var numbered string
 	var truncated bool
 	var lastLine int
-	if p.OutlineOnly {
+	// A range that falls entirely inside the frontmatter has no body lines to
+	// show, so those raw lines come from the file instead. Keeps "read line 1"
+	// reading line 1 rather than returning nothing. Reported range is the range
+	// asked for, since none of it lands in the body.
+	frontmatterRange := p.StartLine > 0 && p.EndLine > 0 && p.EndLine <= offset
+	if frontmatterRange {
+		lo := p.StartLine - 1
+		hi := p.EndLine
+		if lo < 0 {
+			lo = 0
+		}
+		if hi > offset {
+			hi = offset
+		}
+		numbered, truncated, lastLine = numberLines(fileLines[lo:hi], lo+1, readBudget(p.MaxBytes))
+		lastLine = p.EndLine
+	} else if p.OutlineOnly {
 		// An outline keeps each heading's real line number, so the numbers are
 		// the lines a reader would jump to rather than a recount of the outline.
 		headings, numbers := headingEntries(lines, startIdx, endIdx)
+		for i := range numbers {
+			numbers[i] += offset
+		}
 		numbered = numberEntries(headings, numbers)
 		if len(numbers) > 0 {
 			lastLine = numbers[len(numbers)-1]
 		} else {
-			lastLine = startIdx
+			lastLine = startIdx + offset
 		}
 	} else {
-		numbered, truncated, lastLine = numberLines(lines[startIdx:endIdx], startIdx+1, readBudget(p.MaxBytes))
+		numbered, truncated, lastLine = numberLines(lines[startIdx:endIdx], startIdx+1+offset, readBudget(p.MaxBytes))
 	}
 
 	inc := true
@@ -322,8 +351,8 @@ func (v *Vault) readNote(p ReadNoteParams) (NoteResult, error) {
 		Frontmatter:   props,
 		Tags:          tags,
 		Body:          numbered,
-		TotalLines:    len(lines),
-		StartLine:     startLineOf(startIdx, endIdx),
+		TotalLines:    len(fileLines),
+		StartLine:     startLineReport(startIdx, endIdx, offset, p, frontmatterRange),
 		EndLine:       lastLine,
 		Truncated:     truncated,
 		ContentHash:   ContentHash(rawBytes),
@@ -361,6 +390,17 @@ func startLineOf(startIdx, endIdx int) int {
 		return startIdx + 1
 	}
 	return endIdx
+}
+
+// startLineReport decides the start_line a read_note answer should carry. A
+// range chosen inside the frontmatter is reported as asked, because the body
+// holds none of it; every other range is the body's first line moved onto the
+// file's numbering.
+func startLineReport(startIdx, endIdx, offset int, p ReadNoteParams, frontmatterRange bool) int {
+	if frontmatterRange {
+		return p.StartLine
+	}
+	return startLineOf(startIdx, endIdx) + offset
 }
 
 // headingEntries collects the headings in a line range that are not inside a

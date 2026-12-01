@@ -159,7 +159,7 @@ func Tools() []ToolDef {
 		},
 		{
 			Name:        "read_note",
-			Description: "Read a note with line-numbered content, an explicit line range, and a content hash, plus parsed YAML frontmatter, tags, outgoing wikilinks, and optional backlinks. Cite as 'path lines N-M'.",
+			Description: "Read a note with line-numbered content, an explicit line range, and a content hash, plus parsed YAML frontmatter, tags, outgoing wikilinks, and optional backlinks. Line numbers are file-relative (line 1 is the first line of the file, including frontmatter), matching query_tasks, toggle_task, and the rendered body. Cite as 'path lines N-M'.",
 			Annotations: ToolAnnotations{
 				Title:           "Read note",
 				ReadOnlyHint:    true,
